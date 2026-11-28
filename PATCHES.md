@@ -449,8 +449,9 @@ that requirement.
 Relied on by Boundless `src/protocols/kafka/runtime.rs` (the supplied
 transport's connect closure). Regression:
 `protocols::kafka::tests::outcomes::a_produce_answers_its_cutoff_while_a_broker_dial_waits_on_the_runtime`.
-Its native witness, a PID broker scan logged while a real dial is held in the
-callback, fails at its bound on `3f8ff956` and passes with this patch. Before the
+Its native witness, `rd_kafka_connect_any`'s broker scan logged while a real
+dial is held in the callback, is expected to fail at its bound on `3f8ff956`
+and pass with this patch; the runs are recorded below once made. Before the
 fix, a single-thread Boundless reproduction (pool run
 `rt-44e6faa86411433f8c01e1b378d044b4`, Linux) showed the PID timer blocked on the
 broker mutex, Produce blocked on `rk`, and the callback's runtime wait never
