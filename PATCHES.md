@@ -399,3 +399,59 @@ undeclared variable. This branch now defines it as 1, as `config.h` does.
 Windows 11 x64 at `3f8ff956` through rust-rdkafka `417ae5f5`: Boundless's
 current Kafka 4.3.1 real-peer suite passes 214 tests, including the
 five-codec test whose Snappy selection had been refused before.
+
+## Boundless #1046: the runtime connect callback runs without the broker lock
+
+`runtime_connect_cb` is called with no broker lock held. Under `rkb_lock` the
+transport copies `rkb_nodename` with `rd_strdupa`, unlocks, and passes the copy,
+`rkb_runtime_id` (assigned once at broker creation) and the opaque to the
+callback (`rd_kafka_transport_connect`). Boundless's supplied transport performs
+the whole dial in that callback (proxy, TLS, the frozen identity, its deadline)
+and waits for its Tokio runtime there. While the callback held `rkb_lock`,
+every broker scan stopped at that broker for the dial: the idempotent PID timer
+(`rd_kafka_idemp_pid_timer_cb`, under `rd_kafka_wrlock(rk)`, via
+`rd_kafka_broker_random0`) and the 1 s timer's `rd_kafka_connect_any`. With the
+PID timer stuck holding `rk`'s write lock, a Produce on the runtime thread
+(`rd_kafka_producev` → `rd_kafka_topic_new0`) waited for `rk`. The runtime the
+dial needed could then never run, and the operation, its cutoff and the
+connection hung (Boundless #1046). With `connect_any` stuck, every main-thread
+timer stopped for the length of the dial.
+
+Upstream (`40b8217`, and the 2.12.1 base) holds `rkb_lock` across the plain
+`connect_cb` only to borrow `rkb_nodename` ("for rkb_nodename"). It releases the
+lock before interpreting the return and runs its only blocking connect step,
+the host lookup, unlocked (`rd_kafka_broker_connect`). Its SASL client copies
+the nodename under the lock and calls the provider unlocked
+(`rd_kafka_sasl_client_new`), and this branch's runtime SASL hooks already run
+that way. This patch applies the same pattern to `runtime_connect_cb` only. The
+plain `connect_cb` branch is unchanged. The error and retry handling after the
+return is upstream's and unchanged: on error the unpublished socket is closed
+and the broker takes its transport-failure path and reconnect backoff.
+
+State during the call:
+- Only the broker thread connects. It set CONNECT under the lock before resolve
+  and alone owns `rkb_transport`, the address cursor and the backoff; other
+  threads can only queue ops.
+- A logical broker renamed during the dial (`rd_kafka_broker_set_nodename`)
+  bumps `rkb_nodename_epoch` and queues CONNECT, whose handler retires the
+  connection made from the older name. Nothing checks the copy before the
+  returned transport is installed. That is the same window upstream has between
+  its unlocked resolve and the callback, and after the callback unlocks.
+- Termination waits for the callback to return, as before.
+
+Scope of the guarantee: no librdkafka lock is held while a Boundless callback
+waits for the runtime. A broker thread inside the dial still cannot serve its
+ops, so runtime-side Boundless code must not wait synchronously on broker-thread
+work (blocking `purge`, `flush`, synchronous metadata, destroy). Boundless runs
+those on its maintenance thread or blocking workers; this patch does not change
+that requirement.
+
+Relied on by Boundless `src/protocols/kafka/runtime.rs` (the supplied
+transport's connect closure). Regression:
+`protocols::kafka::tests::outcomes::a_produce_answers_its_cutoff_while_a_broker_dial_waits_on_the_runtime`.
+Its native witness, a PID broker scan logged while a real dial is held in the
+callback, fails at its bound on `3f8ff956` and passes with this patch. Before the
+fix, a single-thread Boundless reproduction (pool run
+`rt-44e6faa86411433f8c01e1b378d044b4`, Linux) showed the PID timer blocked on the
+broker mutex, Produce blocked on `rk`, and the callback's runtime wait never
+completing.
