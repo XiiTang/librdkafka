@@ -960,10 +960,10 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
 
         /* An accepted full reply starts a new regex-interest generation:
          * the topics it lists replace the previous snapshot. */
-        if (all_topics) {
+        if (all_topics && rk->rk_conf.metadata_cache_interest) {
                 rd_kafka_wrlock(rk);
                 full_generation =
-                    ++rk->rk_metadata_cache.rkmc_full_generation;
+                    rd_kafka_metadata_cache_full_generation_next(rk);
                 rd_kafka_wrunlock(rk);
         }
 

@@ -585,8 +585,20 @@ destroy of a topic handle, at a lookup's release of its names, at a
 subscription change for the names the old subscription held, and, in the
 same locked update that stamps a new full-reply generation, for regex entries
 the new reply no longer lists. The 1 s timer keeps ordinary expiry only.
-`_WAIT_CACHE` hints are unchanged; they are inserted only for topics that
-already have an interest.
+Hints (`_WAIT_CACHE` and `_NOENT`) are cache entries under the same rule:
+`rd_kafka_metadata_cache_hint` inserts one only for a topic with an interest,
+and still returns an uninterested topic in its query list, so which topics
+are requested is unchanged and only the coalescing entry is not kept. The
+release and the sweep remove hints as well as valid entries, so a replaced
+subscription's hints go with it. Upstream retires a hint only when a reply for
+it is parsed (`rd_kafka_metadata_cache_purge_hints`) or at its expiry
+(`socket.timeout.ms`); both stay.
+
+The full-reply generation is advanced only under `metadata.cache.interest`,
+through `rd_kafka_metadata_cache_full_generation_next`; with the property off
+the parser and the cache take upstream's path. Generations run `1..INT_MAX`
+and 0 stays "no full reply": at the rollover every entry's generation is
+cleared before the new one starts, so no earlier snapshot can become current.
 A full reply accepted before a regex subscription cached none of its matches,
 so setting a subscription that contains a regex clears `rk_ts_full_metadata`
 and the group's next join requests a new full reply, as Java requests a
