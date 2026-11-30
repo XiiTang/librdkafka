@@ -643,3 +643,20 @@ or partial-reply entry is never regex-owned by an indeterminate stamp; a full
 reply stamps its entries after construction. The cache unit test checks a
 hint's zero stamp and that replacing its literal subscription with a matching
 regex, when the latest full reply did not list it, removes the hint.
+
+Evidence for `b7dc5023`, Linux x86-64 against a Kafka 4.3.1 broker, one test
+at a time: pool run `rt-b1b96cb95f624db0bfef84ad47373972` (wrapper exit 1)
+ran 6 CTest cases. `0000_unittests` (both Metadata cache unit tests), `0160`
+with its 13 subtests, `0137`, `0145` and `0045` passed, with the same two
+`noautocreate` `0045` tests skipped. `0146` failed one subtest,
+"producer, two leader changes": its leader-change migration took 1,211 ms
+against a 500 ms bound, a full 1 s spent before the next produce began. The
+same subtest failed once in five `0146` runs on the patch
+(`rt-5fa0f76f080146749a983b681288db17`) and passed in five on the base
+(`rt-2b5790b51a99431fb26fdeb15e85b956`). Run 40 times with every leader-change
+subtest, it passed 160 of 160 on the patch
+(`rt-abee9ce4689d4ae4b7db0065896fcd04`, at most 233 ms) and failed once on the
+base, at 1,205 ms (`rt-7248b7b11309496fb29ffa04a1c48b64`): an intermittent
+mock-cluster delay, not this patch. Pool run
+`rt-2663238a858641c58e64dab9d711ce34` reran `0000` and `0160` through the
+corrected wrapper, which counts `RDUT: PASS` lines for `0000`: exit 0.
