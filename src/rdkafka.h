@@ -4608,6 +4608,34 @@ RD_EXPORT rd_kafka_resp_err_t
 rd_kafka_position(rd_kafka_t *rk, rd_kafka_topic_partition_list_t *partitions);
 
 
+/**
+ * @brief Retrieve the current position and partition conditions of the
+ *        consumer for the list of partitions, without creating handles.
+ *
+ * Each element's offset and err are set as by rd_kafka_position(), except
+ * that a partition the client holds no handle for is reported with
+ * RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION instead of being created.
+ *
+ * \p metadata_errs and \p start_errs must each hold partitions->cnt
+ * elements. For each partition, \p metadata_errs is set to its current
+ * Metadata condition as the client last accepted it: the reason of a
+ * missing or invalid topic, a topic authorization error,
+ * RD_KAFKA_RESP_ERR__UNKNOWN_TOPIC while the topic metadata is not known,
+ * RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION for a partition the topic does not
+ * list, or RD_KAFKA_RESP_ERR_NO_ERROR. \p start_errs is set to the last
+ * error of an unresolved start-offset lookup the consumer is still
+ * retrying, or RD_KAFKA_RESP_ERR_NO_ERROR. The start error is maintained
+ * only when `consumer.partition.conditions` is enabled.
+ *
+ * Nothing is sent and nothing waits.
+ */
+RD_EXPORT rd_kafka_resp_err_t
+rd_kafka_position_conditions(rd_kafka_t *rk,
+                             rd_kafka_topic_partition_list_t *partitions,
+                             rd_kafka_resp_err_t *metadata_errs,
+                             rd_kafka_resp_err_t *start_errs);
+
+
 
 /**
  * @returns the current consumer group metadata associated with this consumer,

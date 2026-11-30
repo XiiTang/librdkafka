@@ -5444,6 +5444,8 @@ rd_kafka_cgrp_subscription_set(rd_kafka_cgrp_t *rkcg,
         RD_IF_FREE(rkcg->rkcg_subscription_regex, rd_kafkap_str_destroy);
 
         rkcg->rkcg_subscription = rktparlist;
+        rd_kafka_metadata_cache_interest_subscription_set(rkcg->rkcg_rk,
+                                                          rktparlist);
 
         if (rkcg->rkcg_subscription) {
                 rkcg->rkcg_flags |= RD_KAFKA_CGRP_F_SUBSCRIPTION;

@@ -580,6 +580,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
         size_t runtime_items = 0;
         int cgrp_subscription_version = -1;
         int16_t ErrorCode             = 0;
+        int full_generation           = 0;
 
         /* If client rack is present, the metadata cache (topic or full) needs
          * to contain the partition to rack map. */
@@ -957,6 +958,15 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
 
         rd_kafka_metadata_decommission_unavailable_brokers(rk, md, rkb);
 
+        /* An accepted full reply starts a new regex-interest generation:
+         * the topics it lists replace the previous snapshot. */
+        if (all_topics) {
+                rd_kafka_wrlock(rk);
+                full_generation =
+                    ++rk->rk_metadata_cache.rkmc_full_generation;
+                rd_kafka_wrunlock(rk);
+        }
+
         for (i = 0; i < md->topic_cnt; i++) {
 
                 /* Ignore topics in blacklist */
@@ -1001,7 +1011,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
                  * for all topics or cache entry
                  * already exists. */
                 rd_kafka_wrlock(rk);
-                cache_changes += rd_kafka_metadata_cache_topic_update(
+                cache_changes += rd_kafka_metadata_cache_topic_update_full(
                     rk, &md->topics[i], &mdi->topics[i],
                     rd_false /*propagate later*/,
                     /* use has_client_rack rather than
@@ -1009,7 +1019,16 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
                     only in case we need to rejoin the group
                     if they change and client.rack is set
                     (KIP-881). */
-                    has_client_rack, rd_kafka_has_reliable_leader_epochs(rkb));
+                    has_client_rack, rd_kafka_has_reliable_leader_epochs(rkb),
+                    full_generation);
+                rd_kafka_wrunlock(rk);
+        }
+
+        /* Regex-only entries of the replaced snapshot lose their interest
+         * now. */
+        if (full_generation) {
+                rd_kafka_wrlock(rk);
+                cache_changes += rd_kafka_metadata_cache_interest_sweep(rk);
                 rd_kafka_wrunlock(rk);
         }
 

@@ -503,6 +503,11 @@ void rd_kafka_toppar_set_fetch_state(rd_kafka_toppar_t *rktp, int fetch_state) {
 
         rktp->rktp_fetch_state = fetch_state;
 
+        /* The start lookup resolved or stopped. */
+        if (fetch_state != RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY &&
+            fetch_state != RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
+
         if (fetch_state == RD_KAFKA_TOPPAR_FETCH_ACTIVE) {
                 rktp->rktp_ts_fetch_backoff = 0;
 
@@ -1642,17 +1647,45 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                                               rktp->rktp_query_pos, err,
                                               "failed to query logical offset");
 
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, rkb->rkb_nodeid, err, 0, NULL,
-                            rktp,
-                            (rktp->rktp_query_pos.offset <=
-                                     RD_KAFKA_OFFSET_TAIL_BASE
-                                 ? rktp->rktp_query_pos.offset -
-                                       RD_KAFKA_OFFSET_TAIL_BASE
-                                 : rktp->rktp_query_pos.offset),
-                            "Failed to query logical offset %s: %s",
-                            rd_kafka_offset2str(rktp->rktp_query_pos.offset),
-                            rd_kafka_err2str(err));
+                        if (rktp->rktp_rkt->rkt_rk->rk_conf
+                                .consumer_partition_conditions &&
+                            rktp->rktp_fetch_state !=
+                                RD_KAFKA_TOPPAR_FETCH_NONE) {
+                                /* The reset either scheduled another
+                                 * lookup, which is read through
+                                 * rd_kafka_position_conditions(), or
+                                 * resolved the start: no notice is
+                                 * queued. A reset that ended fetching
+                                 * keeps its events below. */
+                                if (rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY ||
+                                    rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                                        rktp->rktp_offset_query_err = err;
+                                rd_kafka_dbg(
+                                    rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
+                                    "%.*s [%" PRId32
+                                    "]: failed to query logical offset "
+                                    "%s: %s",
+                                    RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                                    rktp->rktp_partition,
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        } else {
+                                rd_kafka_consumer_err(
+                                    rktp->rktp_fetchq, rkb->rkb_nodeid, err, 0,
+                                    NULL, rktp,
+                                    (rktp->rktp_query_pos.offset <=
+                                             RD_KAFKA_OFFSET_TAIL_BASE
+                                         ? rktp->rktp_query_pos.offset -
+                                               RD_KAFKA_OFFSET_TAIL_BASE
+                                         : rktp->rktp_query_pos.offset),
+                                    "Failed to query logical offset %s: %s",
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        }
 
                 } else {
                         /* Temporary error. Schedule retry. */
@@ -1665,6 +1698,9 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                             rd_kafka_err2str(err));
 
                         rd_kafka_toppar_offset_retry(rktp, 500, tmp);
+                        if (rktp->rktp_rkt->rkt_rk->rk_conf
+                                .consumer_partition_conditions)
+                                rktp->rktp_offset_query_err = err;
                 }
 
                 rd_kafka_toppar_unlock(rktp);
@@ -1864,6 +1900,8 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+        /* A new start replaces the previous one. */
+        rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         if (rkcg) {
                 rd_kafka_assert(rktp->rktp_rkt->rkt_rk, !rktp->rktp_cgrp);
@@ -2039,6 +2077,8 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+        /* A seek replaces the start, also when it stays in OFFSET_QUERY. */
+        rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         /* Reset app offsets since seek()ing is analogue to a (re)assign(),
          * and we want to avoid using the current app offset on resume()
@@ -2685,6 +2725,11 @@ void rd_kafka_toppar_enq_error(rd_kafka_toppar_t *rktp,
                                const char *reason) {
         rd_kafka_op_t *rko;
         char buf[512];
+
+        /* The topic state these notices repeat is read through
+         * rd_kafka_position_conditions(). */
+        if (rktp->rktp_rkt->rkt_rk->rk_conf.consumer_partition_conditions)
+                return;
 
         rko           = rd_kafka_op_new(RD_KAFKA_OP_ERR);
         rko->rko_err  = err;
@@ -4059,6 +4104,11 @@ rd_kafka_topic_partition_list_query_leaders_async_worker(rd_kafka_op_t *rko) {
 reply:
         /* Decommission worker state and reply to caller */
 
+        /* The lookup's interest in its topics' cache entries ends. */
+        if (rko->rko_u.leaders.partitions)
+                rd_kafka_metadata_cache_interest_lookup_remove(
+                    rk, rko->rko_u.leaders.partitions);
+
         if (rd_kafka_timer_stop(&rk->rk_timers, &rko->rko_u.leaders.query_tmr,
                                 RD_DO_LOCK))
                 rd_kafka_enq_once_del_source(rko->rko_u.leaders.eonce,
@@ -4144,6 +4194,9 @@ void rd_kafka_topic_partition_list_query_leaders_async(
         rko->rko_u.leaders.replyq = replyq;
         rko->rko_u.leaders.partitions =
             rd_kafka_topic_partition_list_copy(rktparlist);
+        /* Keep the topics cached until the lookup replies. */
+        rd_kafka_metadata_cache_interest_lookup_add(
+            rk, rko->rko_u.leaders.partitions);
         rko->rko_u.leaders.ts_timeout = rd_timeout_init(timeout_ms);
         rko->rko_u.leaders.cb         = cb;
         rko->rko_u.leaders.opaque     = opaque;
@@ -4180,7 +4233,29 @@ void rd_kafka_topic_partition_list_query_leaders_async(
  *
  * @locks rd_kafka_*lock() MUST NOT be held
  */
+static rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders0(
+    rd_kafka_t *rk,
+    rd_kafka_topic_partition_list_t *rktparlist,
+    rd_list_t *leaders,
+    int timeout_ms);
+
 rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders(
+    rd_kafka_t *rk,
+    rd_kafka_topic_partition_list_t *rktparlist,
+    rd_list_t *leaders,
+    int timeout_ms) {
+        rd_kafka_resp_err_t err;
+
+        /* Keep the topics cached until the lookup returns, also when they
+         * arrive in separate Metadata replies. */
+        rd_kafka_metadata_cache_interest_lookup_add(rk, rktparlist);
+        err = rd_kafka_topic_partition_list_query_leaders0(rk, rktparlist,
+                                                           leaders, timeout_ms);
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, rktparlist);
+        return err;
+}
+
+static rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders0(
     rd_kafka_t *rk,
     rd_kafka_topic_partition_list_t *rktparlist,
     rd_list_t *leaders,

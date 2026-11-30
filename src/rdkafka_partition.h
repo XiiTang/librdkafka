@@ -385,6 +385,13 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
         char *rktp_offset_path; /* Path to offset file */
         FILE *rktp_offset_fp;   /* Offset file pointer */
 
+        rd_kafka_resp_err_t rktp_offset_query_err; /**< Last error handled
+                                                    *   for the current
+                                                    *   unresolved start
+                                                    *   lookup that is still
+                                                    *   being retried.
+                                                    *   Protected by
+                                                    *   rktp_lock. */
         rd_kafka_resp_err_t rktp_last_error; /**< Last Fetch error.
                                               *   Used for suppressing
                                               *   reoccuring errors.

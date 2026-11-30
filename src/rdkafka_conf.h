@@ -234,6 +234,7 @@ struct rd_kafka_conf_s {
         int metadata_refresh_fast_interval_ms;
         int metadata_refresh_sparse;
         int metadata_max_age_ms;
+        int metadata_cache_interest;
         int metadata_propagation_max_ms;
         int debug;
         int broker_addr_ttl;
@@ -430,6 +431,7 @@ struct rd_kafka_conf_s {
         int check_crcs;
         int queued_min_msgs;
         int enable_consumer_record_queue;
+        int consumer_partition_conditions;
         int queued_max_msg_kbytes;
         int64_t queued_max_msg_bytes;
         int fetch_wait_max_ms;

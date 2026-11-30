@@ -3800,6 +3800,87 @@ rd_kafka_position(rd_kafka_t *rk, rd_kafka_topic_partition_list_t *partitions) {
 
 
 
+/**
+ * @brief The Metadata condition of \p rktp from the accepted topic state.
+ *
+ * @locks_required rd_kafka_topic_rdlock(rkt) and rd_kafka_toppar_lock(rktp)
+ */
+static rd_kafka_resp_err_t
+rd_kafka_position_metadata_condition(const rd_kafka_topic_t *rkt,
+                                     const rd_kafka_toppar_t *rktp) {
+        switch (rkt->rkt_state) {
+        case RD_KAFKA_TOPIC_S_NOTEXISTS:
+                return rkt->rkt_notexists_err
+                           ? rkt->rkt_notexists_err
+                           : RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART;
+        case RD_KAFKA_TOPIC_S_ERROR:
+                return rkt->rkt_err;
+        case RD_KAFKA_TOPIC_S_UNKNOWN:
+                return RD_KAFKA_RESP_ERR__UNKNOWN_TOPIC;
+        default:
+                if (rktp->rktp_flags & RD_KAFKA_TOPPAR_F_UNKNOWN)
+                        return RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION;
+                return RD_KAFKA_RESP_ERR_NO_ERROR;
+        }
+}
+
+rd_kafka_resp_err_t
+rd_kafka_position_conditions(rd_kafka_t *rk,
+                             rd_kafka_topic_partition_list_t *partitions,
+                             rd_kafka_resp_err_t *metadata_errs,
+                             rd_kafka_resp_err_t *start_errs) {
+        int i;
+
+        for (i = 0; i < partitions->cnt; i++) {
+                rd_kafka_topic_partition_t *rktpar = &partitions->elems[i];
+                rd_kafka_topic_t *rkt;
+                rd_kafka_toppar_t *rktp = NULL;
+
+                metadata_errs[i] = RD_KAFKA_RESP_ERR_NO_ERROR;
+                start_errs[i]    = RD_KAFKA_RESP_ERR_NO_ERROR;
+
+                /* Find existing handles only: nothing is created and no
+                 * partition is marked desired. */
+                if ((rkt = rd_kafka_topic_find(rk, rktpar->topic,
+                                               1 /*lock*/))) {
+                        rd_kafka_topic_rdlock(rkt);
+                        rktp = rd_kafka_toppar_get(rkt, rktpar->partition,
+                                                   0 /*no ua_on_miss*/);
+                        if (!rktp)
+                                rktp = rd_kafka_toppar_desired_get(
+                                    rkt, rktpar->partition);
+                        if (rktp) {
+                                rd_kafka_toppar_lock(rktp);
+                                metadata_errs[i] =
+                                    rd_kafka_position_metadata_condition(rkt,
+                                                                         rktp);
+                                start_errs[i] = rktp->rktp_offset_query_err;
+                                rd_kafka_topic_partition_set_from_fetch_pos(
+                                    rktpar, rktp->rktp_app_pos);
+                                rd_kafka_toppar_unlock(rktp);
+                        }
+                        rd_kafka_topic_rdunlock(rkt);
+                        if (rktp)
+                                rd_kafka_toppar_destroy(rktp);
+                        rd_kafka_topic_destroy0(rkt);
+                }
+
+                if (!rktp) {
+                        /* The row rd_kafka_position() gives an unknown
+                         * partition. */
+                        rktpar->err    = RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION;
+                        rktpar->offset = RD_KAFKA_OFFSET_INVALID;
+                        continue;
+                }
+
+                rktpar->err = RD_KAFKA_RESP_ERR_NO_ERROR;
+        }
+
+        return RD_KAFKA_RESP_ERR_NO_ERROR;
+}
+
+
+
 struct _query_wmark_offsets_state {
         rd_kafka_broker_reply_t *reply;
         rd_kafka_resp_err_t err;

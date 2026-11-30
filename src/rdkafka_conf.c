@@ -493,6 +493,14 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      "no subscription or no assignment) then only the broker list will "
      "be refreshed every interval but no more often than every 10s.",
      -1, 3600 * 1000, 5 * 60 * 1000},
+    {_RK_GLOBAL, "metadata.cache.interest", _RK_C_BOOL,
+     _RK(metadata_cache_interest),
+     "Cache only the topics the client has an interest in: a topic handle, "
+     "the consumer group subscription (literal names, or regex matches "
+     "listed in the latest accepted full Metadata reply) or an in-progress "
+     "partition leader lookup. An entry is removed when its last interest "
+     "ends.",
+     0, 1, 0},
     {_RK_GLOBAL, "metadata.max.age.ms", _RK_C_INT, _RK(metadata_max_age_ms),
      "Metadata cache max age. "
      "Defaults to topic.metadata.refresh.interval.ms * 3",
@@ -1428,6 +1436,12 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      _RK_C_BOOL, _RK(enable_consumer_record_queue),
      "Route assigned consumer records to a separate queue. Poll the record "
      "queue using the event API and continue polling the group queue.",
+     0, 1, 0},
+    {_RK_GLOBAL | _RK_CONSUMER, "consumer.partition.conditions",
+     _RK_C_BOOL, _RK(consumer_partition_conditions),
+     "Do not enqueue repeating partition notices for a missing or erroring "
+     "topic or for a start-offset lookup that will be retried. Read the "
+     "current conditions with rd_kafka_position_conditions() instead.",
      0, 1, 0},
     {_RK_GLOBAL | _RK_CONSUMER | _RK_MED, "queued.min.messages", _RK_C_INT,
      _RK(queued_min_msgs),

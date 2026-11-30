@@ -100,6 +100,10 @@ void rd_kafka_topic_destroy_final(rd_kafka_topic_t *rkt) {
         rd_kafka_wrlock(rkt->rkt_rk);
         TAILQ_REMOVE(&rkt->rkt_rk->rk_topics, rkt, rkt_link);
         rkt->rkt_rk->rk_topic_cnt--;
+        /* The handle's interest in its cache entry ends here. */
+        if (rkt->rkt_topic)
+                rd_kafka_metadata_cache_interest_release(rkt->rkt_rk,
+                                                         rkt->rkt_topic->str);
         rd_kafka_wrunlock(rkt->rkt_rk);
 
         TAILQ_FOREACH_SAFE(partmsgid, &rkt->rkt_saved_partmsgids, link,
@@ -585,6 +589,8 @@ static void rd_kafka_topic_set_state(rd_kafka_topic_t *rkt, int state) {
 
         if (rkt->rkt_state == RD_KAFKA_TOPIC_S_ERROR)
                 rkt->rkt_err = RD_KAFKA_RESP_ERR_NO_ERROR;
+        if (rkt->rkt_state == RD_KAFKA_TOPIC_S_NOTEXISTS)
+                rkt->rkt_notexists_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         rkt->rkt_state    = state;
         rkt->rkt_ts_state = rd_clock();
@@ -1284,6 +1290,9 @@ rd_bool_t rd_kafka_topic_set_notexists(rd_kafka_topic_t *rkt,
         }
 
         rd_kafka_topic_set_state(rkt, RD_KAFKA_TOPIC_S_NOTEXISTS);
+        /* Every accepted reason is kept, including a changed reason while
+         * the topic already is NOTEXISTS. */
+        rkt->rkt_notexists_err = err;
 
         rkt->rkt_flags &= ~RD_KAFKA_TOPIC_F_LEADER_UNAVAIL;
 

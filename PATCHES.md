@@ -515,3 +515,75 @@ singleton publisher and verifies the private source and record queue stay
 empty and the stopped cursor is unchanged. Both replacements deliver from
 offset 1. All five upstream 0137 subtests passed against Kafka 4.3.1 and
 all three 0145 subtests passed against the mock broker.
+
+## Boundless Kafka memory: partition conditions read through position
+
+Upstream 2.12.1 enqueues an error op on the partition's queue from
+`rd_kafka_toppar_enq_error` on every Metadata reply that leaves an assigned or
+desired partition's topic missing or erroring, and from the ListOffsets reply
+handler after every permanent logical-offset lookup failure while
+`auto.offset.reset` queries again. With `enable.consumer.record.queue` both
+reach the shared record queue without passing the Fetch decision, so a reader
+that polls only when it has room accumulates them without bound. Java's
+consumer keeps these conditions as state and reports them when the
+application calls into it; aiokafka and Sarama retry a missing topic silently.
+
+`consumer.partition.conditions` (default false, so upstream behaviour is
+unchanged) stops both enqueues:
+
+- `rd_kafka_toppar_enq_error` returns before enqueuing;
+- the permanent ListOffsets branch still runs `rd_kafka_offset_reset`. When
+  that leaves the partition in `OFFSET_QUERY` or `OFFSET_WAIT` it records the
+  error in the new `rktp_offset_query_err` and enqueues nothing; when the
+  reset recovered from a cached start (fetch state `ACTIVE`) the explanatory
+  error is a debug log only; when it stopped the partition (`NONE`, under
+  `auto.offset.reset=error`) the `AUTO_OFFSET_RESET` and explanatory events
+  are sent once as upstream. The temporary branch records its error while its
+  retry is pending.
+
+`rktp_offset_query_err` is written under the partition lock and cleared only
+when the start is resolved, stopped or replaced: in
+`rd_kafka_toppar_set_fetch_state` when the state leaves
+`OFFSET_QUERY`/`OFFSET_WAIT`, and in `rd_kafka_toppar_fetch_start` and
+`rd_kafka_toppar_seek` after they install a new position. A pause or resume
+version bump keeps it. `rkt_notexists_err` keeps the reason
+`rd_kafka_topic_set_notexists` accepted, written under the topic write lock
+on every accepted call and cleared in `rd_kafka_topic_set_state` when the
+topic leaves `NOTEXISTS`; `rkt_err` and its readers are unchanged.
+
+`rd_kafka_position_conditions()` reads each listed partition's application
+position and both conditions without creating a topic or partition or marking
+one desired: `rd_kafka_topic_find`, then the known or desired partition under
+the topic read lock, then the partition lock, librdkafka's own order. The
+Metadata condition is `rkt_notexists_err` for `NOTEXISTS`, `rkt_err` for
+`ERROR`, `_UNKNOWN_TOPIC` for `UNKNOWN`, and `_UNKNOWN_PARTITION` for an
+`EXISTS` topic whose partition carries `RD_KAFKA_TOPPAR_F_UNKNOWN`. A
+partition whose handle is gone gets the row `rd_kafka_position()` gives:
+`RD_KAFKA_OFFSET_INVALID` and `_UNKNOWN_PARTITION`.
+
+## Boundless Kafka memory: Metadata cache interest retention
+
+Upstream `rd_kafka_parse_Metadata` inserts every topic of every reply into the
+cache through `rd_kafka_metadata_cache_topic_update`, although the loop's
+comment says only requested or existing entries are updated, and entries live
+until `metadata.max.age.ms`. All-topics replies, Program lookups of distinct
+topics or a broker that adds unrequested topics grow the cache between
+expiries. Java's `Metadata.handleMetadataResponse` skips topics for which
+`retainTopic` is false: the consumer retains its subscription, regex matches
+of the latest full update and the transient topics of an offset lookup for
+its duration (`ConsumerMetadata.java`, `OffsetFetcher.java`, 4.3.1).
+
+`metadata.cache.interest` (default false) caches a reply topic only while it
+has an interest: a topic handle, the consumer group subscription (literal
+names, or regex matches stamped by the latest accepted all-topics reply), or
+an in-progress leader lookup. Both leader-lookup entries register their
+topics in a refcounted name list from start until reply or timeout. A reply
+topic without interest is not inserted and an existing entry for it is
+removed. `rd_kafka_metadata_cache_interest_release()` removes an entry at the
+moment its last interest ends, under the cache write lock: at the final
+destroy of a topic handle, at a lookup's release of its names, at a
+subscription change for the names the old subscription held, and, in the
+same locked update that stamps a new full-reply generation, for regex entries
+the new reply no longer lists. The 1 s timer keeps ordinary expiry only.
+`_WAIT_CACHE` hints are unchanged; they are inserted only for topics that
+already have an interest.
