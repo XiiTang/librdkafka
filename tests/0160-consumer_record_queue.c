@@ -27,12 +27,14 @@
  */
 
 #include "test.h"
+#include "../src/rdkafka_int.h"
 
 struct fetch_gate {
         mtx_t lock;
         cnd_t changed;
         rd_bool_t held;
         rd_bool_t released;
+        rd_bool_t stopped;
         rd_bool_t restarted;
 };
 
@@ -41,6 +43,16 @@ static void fetch_log(const rd_kafka_t *rk,
                       const char *facility,
                       const char *message) {
         struct fetch_gate *gate = rd_kafka_opaque(rk);
+
+        if (!strcmp(facility, "PARTSTATE") &&
+            strstr(message, "Partition late-fetch [0] changed fetch state") &&
+            strstr(message, " -> stopped")) {
+                mtx_lock(&gate->lock);
+                gate->stopped = rd_true;
+                cnd_broadcast(&gate->changed);
+                mtx_unlock(&gate->lock);
+                return;
+        }
 
         if (strcmp(facility, "FETCH"))
                 return;
@@ -95,7 +107,7 @@ static void wait_for_record_count(rd_kafka_queue_t *control,
                     rd_kafka_queue_length(records));
 }
 
-static void test_late_publication(void) {
+static void test_late_publication(rd_bool_t readd_before_reply) {
         const char *bootstrap;
         const char *topic = "late-fetch";
         rd_kafka_mock_cluster_t *cluster = test_mock_cluster_new(1, &bootstrap);
@@ -106,8 +118,10 @@ static void test_late_publication(void) {
         rd_kafka_event_t *event;
         const rd_kafka_message_t *message;
         struct fetch_gate gate = {0};
+        rd_kafka_toppar_t *stopped = NULL;
+        int64_t stopped_offset = RD_KAFKA_OFFSET_INVALID;
 
-        SUB_TEST();
+        SUB_TEST("release %s re-add", readd_before_reply ? "after" : "before");
         TEST_ASSERT(mtx_init(&gate.lock, mtx_plain) == thrd_success);
         TEST_ASSERT(cnd_init(&gate.changed) == thrd_success);
 
@@ -132,16 +146,52 @@ static void test_late_publication(void) {
         TEST_CALL_ERR__(rd_kafka_assign(consumer, assignment));
         wait_for_gate(&gate, &gate.held);
 
-        /* The first reply passed validation. Complete the stop and re-add
-         * while its broker thread is still holding that reply. */
-        TEST_CALL_ERR__(rd_kafka_assign(consumer, NULL));
+        /* The broker thread still holds the validated reply. */
         assignment->elems[0].offset = 1;
-        TEST_CALL_ERR__(rd_kafka_assign(consumer, assignment));
-        wait_for_gate(&gate, &gate.restarted);
+        if (readd_before_reply) {
+                TEST_CALL_ERR__(rd_kafka_assign(consumer, assignment));
+                wait_for_gate(&gate, &gate.restarted);
+        } else {
+                TEST_CALL_ERR__(rd_kafka_assign(consumer, NULL));
+                wait_for_gate(&gate, &gate.stopped);
+                stopped = rd_kafka_toppar_get2(consumer, topic, 0, rd_false,
+                                               rd_false);
+                TEST_ASSERT(stopped, "The stopped partition is still known");
+                rd_kafka_toppar_lock(stopped);
+                stopped_offset = stopped->rktp_offsets.fetch_pos.offset;
+                rd_kafka_toppar_unlock(stopped);
+        }
+
         mtx_lock(&gate.lock);
         gate.released = rd_true;
         cnd_broadcast(&gate.changed);
         mtx_unlock(&gate.lock);
+
+        if (stopped) {
+                const struct rd_kafka_metadata *metadata;
+                int64_t offset;
+
+                /* The only broker must finish handling the held Fetch before
+                 * it can serve this Metadata request on the same client. */
+                TEST_CALL_ERR__(rd_kafka_metadata(consumer, 1, NULL, &metadata,
+                                                  tmout_multip(5000)));
+                rd_kafka_metadata_destroy(metadata);
+                /* Drive the same singleton publisher as a Metadata notice. */
+                rd_kafka_toppar_enq_error(
+                    stopped, RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART,
+                    "late Metadata notice");
+                TEST_ASSERT(rd_kafka_q_len(stopped->rktp_fetchq) == 0,
+                            "Stopped source retained a reply or notice");
+                rd_kafka_toppar_lock(stopped);
+                offset = stopped->rktp_offsets.fetch_pos.offset;
+                rd_kafka_toppar_unlock(stopped);
+                TEST_ASSERT(offset == stopped_offset,
+                            "Stopped partition cursor changed after old Fetch");
+                TEST_ASSERT(rd_kafka_queue_length(records) == 0,
+                            "Stopped partition published on the record queue");
+                rd_kafka_toppar_destroy(stopped);
+                TEST_CALL_ERR__(rd_kafka_assign(consumer, assignment));
+        }
 
         wait_for_record_count(control, records, 1);
         event = rd_kafka_queue_poll(records, 1000);
@@ -242,6 +292,7 @@ static void test_routing_and_pause(void) {
 
 int main_0160_consumer_record_queue(int argc, char **argv) {
         test_routing_and_pause();
-        test_late_publication();
+        test_late_publication(rd_false);
+        test_late_publication(rd_true);
         return 0;
 }

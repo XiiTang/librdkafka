@@ -467,24 +467,28 @@ static RD_INLINE RD_UNUSED int rd_kafka_q_enq1(rd_kafka_q_t *rkq,
                 return rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR__DESTROY);
         }
 
-        if (!(fwdq = rkq->rkq_fwdq)) {
-                rd_kafka_q_enq_local(rkq, rko, orig_destq, at_head);
-                if (do_lock)
-                        mtx_unlock(&rkq->rkq_lock);
-        } else if (rkq->rkq_flags & RD_KAFKA_Q_F_RECORD_SOURCE) {
-                /* Keep the source locked through insertion. Stop reclaims
-                 * this partition's ops and unlinks while holding that lock. */
-                rd_bool_t ready;
-                mtx_lock(&fwdq->rkq_lock);
-                rd_dassert(!fwdq->rkq_fwdq);
-                ready = fwdq->rkq_flags & RD_KAFKA_Q_F_READY;
-                if (ready)
-                        rd_kafka_q_enq_local(fwdq, rko, orig_destq, at_head);
-                mtx_unlock(&fwdq->rkq_lock);
+        fwdq = rkq->rkq_fwdq;
+        if (rkq->rkq_flags & RD_KAFKA_Q_F_RECORD_SOURCE) {
+                /* Assignment removal extracts its ops and unlinks under
+                 * this lock. An unassigned source has no reader. */
+                rd_bool_t ready = rd_false;
+                if (fwdq) {
+                        mtx_lock(&fwdq->rkq_lock);
+                        rd_dassert(!fwdq->rkq_fwdq);
+                        ready = fwdq->rkq_flags & RD_KAFKA_Q_F_READY;
+                        if (ready)
+                                rd_kafka_q_enq_local(fwdq, rko, orig_destq,
+                                                     at_head);
+                        mtx_unlock(&fwdq->rkq_lock);
+                }
                 if (do_lock)
                         mtx_unlock(&rkq->rkq_lock);
                 if (!ready)
                         return rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR__DESTROY);
+        } else if (!fwdq) {
+                rd_kafka_q_enq_local(rkq, rko, orig_destq, at_head);
+                if (do_lock)
+                        mtx_unlock(&rkq->rkq_lock);
         } else {
                 rd_kafka_q_keep(fwdq);
                 if (do_lock)

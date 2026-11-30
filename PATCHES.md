@@ -468,9 +468,11 @@ completing.
 Upstream 2.12.1 starts assigned fetchers on the group queue. A caller that
 splits partition queues to keep group callbacks moving grants each split its
 own full fetch allowance and can leave first replies on the group queue.
-`enable.consumer.record.queue` selects a single event-only destination at
-Fetch start while group, OffsetFetch and other control events keep their
-existing queue. The Fetch scheduler reads the forwarded counts and bytes as
+`enable.consumer.record.queue` installs a single event-only destination
+when the partition is marked assigned. Group, OffsetFetch and other control
+events keep their existing queue. A stored-offset refusal can leave an
+accepted assignment without a started fetcher. Metadata notices for that
+partition still reach the record queue. The Fetch scheduler reads the forwarded counts and bytes as
 before. Responses already requested can pass the scheduling threshold.
 
 Upstream checks the request version before decoding and later concatenates
@@ -478,16 +480,20 @@ the batch through the partition queue. A stop in between can unlink the
 destination, leaving an old reply in the private partition queue. The opt-in
 handoff checks the applied partition version, broker and active route under
 the partition and queue locks before publishing decoded records, versioned
-Fetch errors or EOF and committing their decoded position. Issued versions
+Fetch errors or EOF and committing their decoded position. An outstanding
+stop also fences publication because an eager replacement can attach its
+record route before the previous stop applies. Issued versions
 still filter delivery as upstream does. Deferred out-of-range position
 resets remain a separate control path (Boundless #1072).
 
 Upstream enqueues version barriers for accumulating batch readers and
 purges only a stale queue prefix. The opt-in event reader needs no batch
 barrier. Applied transitions retire the affected partition's obsolete ops
-throughout the shared queue and stop removes all its ops before unlinking.
-The opted-in source holds its forwarding lock through singleton insertion,
-so stop also reclaims notices that reached that route. Native destruction
+throughout the shared queue. Assignment removal reclaims every remaining
+operation of the partition and unlinks its source, including when Fetch
+never started. The source lock serializes that work with singleton
+insertion. An unassigned source drops late notices at the same enqueue
+entry because it has no reader. Native destruction
 disables and empties the shared queue before broker decommissioning.
 
 Linux x86-64 regression 0160 (pool `rt-87e8d562a50f49f99ed49efd2bd59382`)
@@ -499,3 +505,13 @@ same run executed and passed all five subtests of upstream regression 0137
 (batch barriers against Kafka 4.3.1) and all three subtests of 0145
 (pause/resume against the mock broker). It executed both subtests of 0160.
 The earlier quick-mode receipt skipped the subtests.
+
+
+Review regression evidence on Linux x86-64, pool
+`rt-31b4447f9d0b415980d12b667a243e60`. 0160 passed three subtests. The
+held Fetch is released both after an eager replacement and during the
+stopped interval before re-add. The latter also drives the Metadata
+singleton publisher and verifies the private source and record queue stay
+empty and the stopped cursor is unchanged. Both replacements deliver from
+offset 1. All five upstream 0137 subtests passed against Kafka 4.3.1 and
+all three 0145 subtests passed against the mock broker.

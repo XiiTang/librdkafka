@@ -398,10 +398,8 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                    *   track of whether the toppar has
                                    *   been started or not. */
         rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
-                                   *   outstanding. This is used by the
-                                   *   assignment code to avoid counting
-                                   *   more than one stop reply for the
-                                   *   toppar. */
+                                   *   outstanding. Updated under rktp_lock
+                                   *   for the record publication check. */
 
         rd_kafka_replyq_t rktp_replyq; /* Current replyq+version
                                         * for propagating
@@ -1087,6 +1085,7 @@ static RD_INLINE RD_UNUSED int rd_kafka_op_version_outdated(rd_kafka_op_t *rko,
         return 0;
 }
 
+void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp);
 void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
                                    rd_kafka_broker_t *broker,
                                    rd_kafka_q_t *batch,

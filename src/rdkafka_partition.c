@@ -198,7 +198,6 @@ static void rd_kafka_toppar_consumer_lag_tmr_cb(rd_kafka_timers_t *rkts,
 static void rd_kafka_toppar_op_version_bump(
     rd_kafka_toppar_t *rktp,
     int32_t version,
-    rd_bool_t stopping,
     struct rd_kafka_op_head_s *removed) {
         rd_kafka_op_t *rko;
         rd_kafka_q_t *source = rktp->rktp_fetchq;
@@ -207,12 +206,9 @@ static void rd_kafka_toppar_op_version_bump(
         rktp->rktp_op_version = version;
         if (recordq) {
                 rd_kafka_q_lock(source);
-                if (source->rkq_fwdq == recordq) {
+                if (source->rkq_fwdq == recordq)
                         rd_kafka_q_extract_toppar(recordq, rktp, version,
-                                                   stopping, removed);
-                        if (stopping)
-                                rd_kafka_q_fwd_set0(source, NULL, 0, 0);
-                }
+                                                   rd_false, removed);
                 rd_kafka_q_unlock(source);
                 /* Event polling checks versions on dequeue. A barrier op is
                  * only needed by readers accumulating a native batch. */
@@ -228,7 +224,9 @@ static void rd_kafka_toppar_op_version_bump(
 
 
 /* Final Fetch handoff for the opt-in record queue. The applied version
- * fences publication against stop and re-add. The issued version remains
+ * fences publication after stop applies. While a stop is outstanding a
+ * replacement assignment may already have attached its route for notices.
+ * The issued version remains
  * a dequeue check because a refused Seek can advance it without applying. */
 void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
                                    rd_kafka_broker_t *broker,
@@ -240,7 +238,7 @@ void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
 
         rd_kafka_toppar_lock(rktp);
         if (request->version == rktp->rktp_op_version &&
-            rktp->rktp_broker == broker) {
+            rktp->rktp_broker == broker && !rktp->rktp_wait_stop) {
                 rd_kafka_q_lock(source);
                 if (source->rkq_fwdq == recordq) {
                         rd_kafka_q_lock(recordq);
@@ -262,6 +260,26 @@ static void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed) 
                 TAILQ_REMOVE(removed, rko, rko_link);
                 rd_kafka_op_destroy(rko);
         }
+}
+
+
+/* Assignment removal also runs for partitions that never started fetching.
+ * The source lock serializes singleton publication with extraction and unlink.
+ * A started partition awaiting stop cannot publish through a replacement route.
+ */
+void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp) {
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
+        rd_kafka_q_lock(source);
+        if (source->rkq_fwdq) {
+                rd_kafka_q_extract_toppar(source->rkq_fwdq, rktp, 0, rd_true,
+                                           &removed);
+                rd_kafka_q_fwd_set0(source, NULL, 0, 0);
+        }
+        rd_kafka_q_unlock(source);
+
+        rd_kafka_toppar_destroy_retired(&removed);
 }
 
 
@@ -1845,7 +1863,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
                 goto err_reply;
         }
 
-        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
 
         if (rkcg) {
                 rd_kafka_assert(rktp->rktp_rkt->rkt_rk, !rktp->rktp_cgrp);
@@ -1954,14 +1972,14 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                      rktp->rktp_partition,
                      rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
 
-        rd_kafka_toppar_op_version_bump(rktp, version, rd_true, &removed);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
 
         /* Abort pending offset lookups. */
         if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
                 rd_kafka_timer_stop(&rktp->rktp_rkt->rkt_rk->rk_timers,
                                     &rktp->rktp_offset_query_tmr, 1 /*lock*/);
 
-        /* Clear out the forwarding queue. */
+        /* The opt-in route belongs to the assignment. */
         if (!rktp->rktp_rkt->rkt_rk->rk_consumer.recordq)
                 rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
 
@@ -2020,7 +2038,7 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
                 goto err_reply;
         }
 
-        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
 
         /* Reset app offsets since seek()ing is analogue to a (re)assign(),
          * and we want to avoid using the current app offset on resume()
@@ -2080,7 +2098,7 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
 
         rd_kafka_toppar_lock(rktp);
 
-        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
 
         if (!pause && (rktp->rktp_flags & flag) != flag) {
                 rd_kafka_dbg(rk, TOPIC, "RESUME",
@@ -2428,11 +2446,6 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
                                                    rd_kafka_replyq_t replyq) {
         int32_t version;
 
-        rd_bool_t separate = fwdq &&
-            fwdq == rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
-
-        if (separate)
-                rd_kafka_toppar_lock(rktp);
         rd_kafka_q_lock(rktp->rktp_fetchq);
         if (fwdq && !(rktp->rktp_fetchq->rkq_flags & RD_KAFKA_Q_F_FWD_APP))
                 rd_kafka_q_fwd_set0(rktp->rktp_fetchq, fwdq, 0, /* no do_lock */
@@ -2441,8 +2454,6 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
 
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
-        if (separate)
-                rd_kafka_toppar_unlock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "CONSUMER",
                      "Start consuming %.*s [%" PRId32 "] at %s (v%" PRId32 ")",
