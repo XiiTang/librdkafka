@@ -490,10 +490,12 @@ The opted-in source holds its forwarding lock through singleton insertion,
 so stop also reclaims notices that reached that route. Native destruction
 disables and empties the shared queue before broker decommissioning.
 
-Linux x86-64 regression 0160 (pool `rt-8fb24e22445b4ef7b12dbcc279bc78cb`)
+Linux x86-64 regression 0160 (pool `rt-87e8d562a50f49f99ed49efd2bd59382`)
 checks the first assignment's record route, selective retirement across 32
 completed Pauses, resumption at ordered offsets, and destruction with unread
 responses. It holds a broker reply after preliminary validation across stop
 and re-add and checks that only the replacement offset is published. The
-same run passed upstream regressions 0137 (batch barriers) and 0145
-(pause/resume).
+same run executed and passed all five subtests of upstream regression 0137
+(batch barriers against Kafka 4.3.1) and all three subtests of 0145
+(pause/resume against the mock broker). It executed both subtests of 0160.
+The earlier quick-mode receipt skipped the subtests.
