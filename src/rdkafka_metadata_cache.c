@@ -305,6 +305,9 @@ static struct rd_kafka_metadata_cache_entry *rd_kafka_metadata_cache_entry_new(
         rd_tmpabuf_finalize(&tbuf);
 
         rkmce = rd_tmpabuf_alloc(&tbuf, sizeof(*rkmce));
+        /* No full-reply generation until a full reply stamps the entry:
+         * hints and partial replies are never regex-owned. */
+        rkmce->rkmce_full_generation = 0;
 
         rkmce->rkmce_mtopic = *mtopic;
 
@@ -549,6 +552,7 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
         rd_tmpabuf_finalize(&tbuf);
 
         rkmce = rd_tmpabuf_alloc(&tbuf, sizeof(*rkmce));
+        rkmce->rkmce_full_generation = 0;
 
         rkmce->rkmce_mtopic = *mdt;
 
@@ -1612,6 +1616,8 @@ static int unittest_metadata_cache_interest_retention(void) {
         rd_kafka_topic_t *rkt;
         rd_kafka_topic_partition_list_t *subscription, *lookup, *other;
         rd_kafka_topic_partition_list_t *lookup_hint, *lookup_hint2, *rx;
+        rd_kafka_topic_partition_list_t *literal, *regex;
+        const char *lit_full[] = {"lit-other"};
         rd_list_t hint_topics, hinted;
         const char *gen1[] = {"gen-a"};
         const char *gen2[] = {"gen-b"};
@@ -1804,6 +1810,34 @@ static int unittest_metadata_cache_interest_retention(void) {
         RD_UT_ASSERT(ut_interest_entry_cnt(rk) == 1,
                      "%d entries for the handle alone",
                      ut_interest_entry_cnt(rk));
+
+        /* A hint carries no full-reply generation. Replacing its literal
+         * subscription with a regex that matches it, when the latest full
+         * reply did not list it, leaves it without an interest. */
+        literal = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(literal, "lit-x",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, literal);
+        ut_interest_full_reply(rk, lit_full, RD_ARRAYSIZE(lit_full));
+        rd_kafka_metadata_cache_hint_rktparlist(rk, literal, NULL);
+        rd_kafka_rdlock(rk);
+        {
+                const struct rd_kafka_metadata_cache_entry *hint =
+                    rd_kafka_metadata_cache_find(rk, "lit-x", 0 /*any*/);
+                RD_UT_ASSERT(hint && !RD_KAFKA_METADATA_CACHE_VALID(hint) &&
+                                 hint->rkmce_full_generation == 0,
+                             "literal hint missing or stamped");
+        }
+        rd_kafka_rdunlock(rk);
+        regex = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(regex, "^lit-.*",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, regex);
+        RD_UT_ASSERT(!ut_interest_hinted(rk, "lit-x"),
+                     "regex kept a hint the latest full reply did not list");
+        rd_kafka_metadata_cache_interest_subscription_set(rk, NULL);
+        rd_kafka_topic_partition_list_destroy(regex);
+        rd_kafka_topic_partition_list_destroy(literal);
 
         /* Generation rollover keeps 0 reserved and makes no earlier snapshot
          * current. */

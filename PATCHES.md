@@ -620,12 +620,26 @@ behaviour. Run alone it passed 7 of 8 times on the patch
 (`rt-30cb5f7643a540e791a41a16b3fbda37`, `rt-1f4f8fa7aab944429d3df26982c7d79b`),
 where the same wait took up to 4.3 s of its 5 s.
 
-The hint and generation follow-up (`2d18d2f3`) passed Linux x86-64 pool run
+The hint and generation follow-up (`2d18d2f3`) ran in Linux x86-64 pool run
 `rt-ce139da87665472b83bc6c91be206e0d` against a Kafka 4.3.1 broker, one test
-at a time: the Metadata cache unit tests (including subscription turnover
-with replies held, counting hints, and the generation rollover), every
-`0160` subtest, `0137`, `0145`, `0146` and every `0045` test. The `0045`
+at a time. CTest ran 6 cases with 0 failures: `0000_unittests` (Metadata cache
+unit tests, including subscription turnover with replies held, counting
+hints, and the generation rollover), `0160` with its 13 subtests, `0137`,
+`0145`, `0146` and `0045` (`subscribe_update`, `subscribe_update_mock`,
+`subscribe_update_racks_mock`, `resubscribe_with_regex` and
+`subscribe_many_updates` passed; `subscribe_update_non_exist_and_partchange`
+and `subscribe_update_topic_remove` skipped: they need the `noautocreate` scenario,
+which this broker setup does not run). The
+pool run itself exited 1: the evidence wrapper required a "PASS (" line from
+`0000_unittests`, which reports its unit tests as `RDUT: PASS` instead. The `0045`
 visibility failure above also occurs on the base: pool run
 `rt-4565f019124c46ff9a020e8338db1923` ran the broker `0045` tests 30 times in
 sequence on unpatched 2.12.1 against one broker, and the first repetition
 already failed the same 5 s wait for `topic99`.
+
+Cache entries are built with `rkmce_full_generation` 0 in both constructors
+(`rd_kafka_metadata_cache_entry_new` and the partition-merge copy), so a hint
+or partial-reply entry is never regex-owned by an indeterminate stamp; a full
+reply stamps its entries after construction. The cache unit test checks a
+hint's zero stamp and that replacing its literal subscription with a matching
+regex, when the latest full reply did not list it, removes the hint.
