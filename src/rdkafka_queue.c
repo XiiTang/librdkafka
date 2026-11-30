@@ -243,6 +243,29 @@ int rd_kafka_q_purge0(rd_kafka_q_t *rkq, int do_lock) {
 }
 
 
+/* Detach only this partition's retired ops, preserving sibling order.
+ * The caller destroys the extracted ops after dropping its transition locks. */
+void rd_kafka_q_extract_toppar(rd_kafka_q_t *rkq,
+                               rd_kafka_toppar_t *rktp,
+                               int32_t version,
+                               rd_bool_t stopping,
+                               struct rd_kafka_op_head_s *removed) {
+        rd_kafka_op_t *rko, *next;
+
+        rd_kafka_q_lock(rkq);
+        TAILQ_FOREACH_SAFE(rko, &rkq->rkq_q, rko_link, next) {
+                if (rko->rko_rktp == rktp &&
+                    (stopping || rd_kafka_op_version_outdated(rko, version))) {
+                        rd_kafka_q_deq0(rkq, rko);
+                        TAILQ_INSERT_TAIL(removed, rko, rko_link);
+                }
+        }
+        if (!rkq->rkq_qlen)
+                rd_kafka_q_mark_served(rkq);
+        rd_kafka_q_unlock(rkq);
+}
+
+
 /**
  * Purge all entries from a queue with a rktp version smaller than `version`
  * This shaves off the head of the queue, up until the first rko with
@@ -917,13 +940,20 @@ rd_kafka_queue_t *rd_kafka_queue_get_consumer(rd_kafka_t *rk) {
         return rd_kafka_queue_new0(rk, rk->rk_cgrp->rkcg_q);
 }
 
+rd_kafka_queue_t *rd_kafka_queue_get_consumer_records(rd_kafka_t *rk) {
+        if (rk->rk_type != RD_KAFKA_CONSUMER || !rk->rk_consumer.recordq)
+                return NULL;
+        return rd_kafka_queue_new0(rk, rk->rk_consumer.recordq);
+}
+
+
 rd_kafka_queue_t *rd_kafka_queue_get_partition(rd_kafka_t *rk,
                                                const char *topic,
                                                int32_t partition) {
         rd_kafka_toppar_t *rktp;
         rd_kafka_queue_t *result;
 
-        if (rk->rk_type == RD_KAFKA_PRODUCER)
+        if (rk->rk_type != RD_KAFKA_CONSUMER || rk->rk_consumer.recordq)
                 return NULL;
 
         rktp = rd_kafka_toppar_get2(rk, topic, partition, 0, /* no ua_on_miss */

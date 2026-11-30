@@ -3593,6 +3593,18 @@ RD_EXPORT
 rd_kafka_queue_t *rd_kafka_queue_get_consumer(rd_kafka_t *rk);
 
 /**
+ * @returns a reference to the separate record queue of an opted-in
+ *          high-level consumer, or NULL if it has no such queue.
+ *
+ * Serve this queue with rd_kafka_queue_poll() and continue polling the
+ * consumer queue for rebalance and other control events. The record queue
+ * must not be forwarded, used as a reply target, or used with the batch
+ * consume API. Release the reference with rd_kafka_queue_destroy().
+ */
+RD_EXPORT
+rd_kafka_queue_t *rd_kafka_queue_get_consumer_records(rd_kafka_t *rk);
+
+/**
  * @returns a reference to the partition's queue, or NULL if
  *          partition is invalid.
  *

@@ -195,15 +195,73 @@ static void rd_kafka_toppar_consumer_lag_tmr_cb(rd_kafka_timers_t *rkts,
  * @locks_required rd_kafka_toppar_lock() must be held.
  * @locality Toppar handler thread
  */
-void rd_kafka_toppar_op_version_bump(rd_kafka_toppar_t *rktp, int32_t version) {
+static void rd_kafka_toppar_op_version_bump(
+    rd_kafka_toppar_t *rktp,
+    int32_t version,
+    rd_bool_t stopping,
+    struct rd_kafka_op_head_s *removed) {
         rd_kafka_op_t *rko;
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        rd_kafka_q_t *recordq = rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
 
         rktp->rktp_op_version = version;
+        if (recordq) {
+                rd_kafka_q_lock(source);
+                if (source->rkq_fwdq == recordq) {
+                        rd_kafka_q_extract_toppar(recordq, rktp, version,
+                                                   stopping, removed);
+                        if (stopping)
+                                rd_kafka_q_fwd_set0(source, NULL, 0, 0);
+                }
+                rd_kafka_q_unlock(source);
+                /* Event polling checks versions on dequeue. A barrier op is
+                 * only needed by readers accumulating a native batch. */
+                return;
+        }
+
         rko                   = rd_kafka_op_new(RD_KAFKA_OP_BARRIER);
         rko->rko_version      = version;
         rko->rko_prio         = RD_KAFKA_PRIO_FLASH;
         rko->rko_rktp         = rd_kafka_toppar_keep(rktp);
         rd_kafka_q_enq(rktp->rktp_fetchq, rko);
+}
+
+
+/* Final Fetch handoff for the opt-in record queue. The applied version
+ * fences publication against stop and re-add. The issued version remains
+ * a dequeue check because a refused Seek can advance it without applying. */
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
+                                   rd_kafka_broker_t *broker,
+                                   rd_kafka_q_t *batch,
+                                   const rd_kafka_fetch_pos_t *position) {
+        rd_kafka_toppar_t *rktp = request->rktp;
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        rd_kafka_q_t *recordq = rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
+
+        rd_kafka_toppar_lock(rktp);
+        if (request->version == rktp->rktp_op_version &&
+            rktp->rktp_broker == broker) {
+                rd_kafka_q_lock(source);
+                if (source->rkq_fwdq == recordq) {
+                        rd_kafka_q_lock(recordq);
+                        if (rd_kafka_q_ready(recordq) &&
+                            rd_kafka_q_concat0(recordq, batch, 0) != -1 &&
+                            position)
+                                rktp->rktp_offsets.fetch_pos = *position;
+                        rd_kafka_q_unlock(recordq);
+                }
+                rd_kafka_q_unlock(source);
+        }
+        rd_kafka_toppar_unlock(rktp);
+}
+
+
+static void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed) {
+        rd_kafka_op_t *rko;
+        while ((rko = TAILQ_FIRST(removed))) {
+                TAILQ_REMOVE(removed, rko, rko_link);
+                rd_kafka_op_destroy(rko);
+        }
 }
 
 
@@ -303,6 +361,9 @@ rd_kafka_toppar_t *rd_kafka_toppar_new0(rd_kafka_topic_t *rkt,
 
         rd_refcnt_init(&rktp->rktp_refcnt, 0);
         rktp->rktp_fetchq          = rd_kafka_consume_q_new(rkt->rkt_rk);
+        if (rkt->rkt_rk->rk_type == RD_KAFKA_CONSUMER &&
+            rkt->rkt_rk->rk_consumer.recordq)
+                rktp->rktp_fetchq->rkq_flags |= RD_KAFKA_Q_F_RECORD_SOURCE;
         rktp->rktp_ops             = rd_kafka_q_new(rkt->rkt_rk);
         rktp->rktp_ops->rkq_serve  = rd_kafka_toppar_op_serve;
         rktp->rktp_ops->rkq_opaque = rktp;
@@ -1765,6 +1826,8 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
         rd_kafka_resp_err_t err = 0;
         int32_t version         = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
@@ -1782,7 +1845,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
                 goto err_reply;
         }
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
 
         if (rkcg) {
                 rd_kafka_assert(rktp->rktp_rkt->rkt_rk, !rktp->rktp_cgrp);
@@ -1820,6 +1883,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
 
         /* Signal back to caller thread that start has commenced, or err */
 err_reply:
+        rd_kafka_toppar_destroy_retired(&removed);
         if (rko_orig->rko_replyq.q) {
                 rd_kafka_op_t *rko;
 
@@ -1880,6 +1944,8 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                                 rd_kafka_op_t *rko_orig) {
         int32_t version = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
@@ -1888,7 +1954,7 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                      rktp->rktp_partition,
                      rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, rd_true, &removed);
 
         /* Abort pending offset lookups. */
         if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
@@ -1896,7 +1962,8 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                                     &rktp->rktp_offset_query_tmr, 1 /*lock*/);
 
         /* Clear out the forwarding queue. */
-        rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
+        if (!rktp->rktp_rkt->rkt_rk->rk_consumer.recordq)
+                rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
 
         /* Assign the future replyq to propagate stop results. */
         rd_kafka_assert(rktp->rktp_rkt->rkt_rk, rktp->rktp_replyq.q == NULL);
@@ -1908,6 +1975,11 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
         /* Stop offset store (possibly async).
          * NOTE: will call .._stopped() if store finishes immediately,
          *       so no more operations after this call! */
+        if (rktp->rktp_rkt->rkt_rk->rk_consumer.recordq) {
+                rd_kafka_toppar_unlock(rktp);
+                rd_kafka_toppar_destroy_retired(&removed);
+                rd_kafka_toppar_lock(rktp);
+        }
         rd_kafka_offset_store_stop(rktp);
 
         rd_kafka_toppar_unlock(rktp);
@@ -1925,6 +1997,8 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
                           rd_kafka_op_t *rko_orig) {
         rd_kafka_resp_err_t err = 0;
         int32_t version         = rko_orig->rko_version;
+
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
 
         rd_kafka_toppar_lock(rktp);
 
@@ -1946,7 +2020,7 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
                 goto err_reply;
         }
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
 
         /* Reset app offsets since seek()ing is analogue to a (re)assign(),
          * and we want to avoid using the current app offset on resume()
@@ -1972,6 +2046,7 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
         /* Signal back to caller thread that seek has commenced, or err */
 err_reply:
         rd_kafka_toppar_unlock(rktp);
+        rd_kafka_toppar_destroy_retired(&removed);
 
         if (rko_orig->rko_replyq.q) {
                 rd_kafka_op_t *rko;
@@ -2001,9 +2076,11 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
         int flag        = rko_orig->rko_u.pause.flag;
         int32_t version = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, rd_false, &removed);
 
         if (!pause && (rktp->rktp_flags & flag) != flag) {
                 rd_kafka_dbg(rk, TOPIC, "RESUME",
@@ -2015,6 +2092,7 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
                              (flag & RD_KAFKA_TOPPAR_F_APP_PAUSE ? "application"
                                                                  : "library"));
                 rd_kafka_toppar_unlock(rktp);
+                rd_kafka_toppar_destroy_retired(&removed);
                 return;
         }
 
@@ -2100,7 +2178,9 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
         }
         rd_kafka_toppar_unlock(rktp);
 
-        if (pause && rk->rk_type == RD_KAFKA_CONSUMER) {
+        rd_kafka_toppar_destroy_retired(&removed);
+        if (pause && rk->rk_type == RD_KAFKA_CONSUMER &&
+            !rk->rk_consumer.recordq) {
                 /* Flush partition's fetch queue */
                 rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
                                                 rko_orig->rko_version);
@@ -2348,6 +2428,11 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
                                                    rd_kafka_replyq_t replyq) {
         int32_t version;
 
+        rd_bool_t separate = fwdq &&
+            fwdq == rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
+
+        if (separate)
+                rd_kafka_toppar_lock(rktp);
         rd_kafka_q_lock(rktp->rktp_fetchq);
         if (fwdq && !(rktp->rktp_fetchq->rkq_flags & RD_KAFKA_Q_F_FWD_APP))
                 rd_kafka_q_fwd_set0(rktp->rktp_fetchq, fwdq, 0, /* no do_lock */
@@ -2356,6 +2441,8 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_fetch_start(rd_kafka_toppar_t *rktp,
 
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
+        if (separate)
+                rd_kafka_toppar_unlock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "CONSUMER",
                      "Start consuming %.*s [%" PRId32 "] at %s (v%" PRId32 ")",

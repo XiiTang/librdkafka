@@ -558,7 +558,10 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                         rd_kafka_toppar_op_fetch_start(
                             rktp,
                             rd_kafka_topic_partition_get_fetch_pos(rktpar),
-                            rk->rk_consumer.q, RD_KAFKA_NO_REPLYQ);
+                            rk->rk_consumer.recordq
+                                ? rk->rk_consumer.recordq
+                                : rk->rk_consumer.q,
+                            RD_KAFKA_NO_REPLYQ);
 
 
                 } else if (can_query_offsets) {

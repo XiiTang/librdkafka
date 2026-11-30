@@ -595,6 +595,7 @@ struct rd_kafka_s {
                 /** Application consumer queue for messages, events and errors.
                  *  (typically points to rkcg_q) */
                 rd_kafka_q_t *q;
+                rd_kafka_q_t *recordq; /**< Optional event-only Fetch queue. */
                 /** Current assigned partitions through assign() et.al. */
                 rd_kafka_assignment_t assignment;
                 /** Waiting for this number of commits to finish. */

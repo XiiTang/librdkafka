@@ -1013,6 +1013,8 @@ void rd_kafka_destroy_final(rd_kafka_t *rk) {
 
         if (rk->rk_type == RD_KAFKA_CONSUMER) {
                 rd_kafka_assignment_destroy(rk);
+                if (rk->rk_consumer.recordq)
+                        rd_kafka_q_destroy(rk->rk_consumer.recordq);
                 if (rk->rk_consumer.q)
                         rd_kafka_q_destroy(rk->rk_consumer.q);
                 rd_avg_destroy(
@@ -1246,6 +1248,13 @@ static void rd_kafka_destroy_internal(rd_kafka_t *rk) {
 
         /* Call on_destroy() interceptors */
         rd_kafka_interceptors_on_destroy(rk);
+
+        /* Queued Fetch replies keep brokers alive. Disable publication and
+         * release unread replies before decommissioning or joining brokers. */
+        if (rk->rk_type == RD_KAFKA_CONSUMER && rk->rk_consumer.recordq) {
+                rd_kafka_q_disable(rk->rk_consumer.recordq);
+                rd_kafka_q_purge(rk->rk_consumer.recordq);
+        }
 
         /* Brokers pick up on rk_terminate automatically. */
 
@@ -2650,6 +2659,9 @@ rd_kafka_t *rd_kafka_new(rd_kafka_type_t type,
                             rk->rk_client_id);
                         rk->rk_consumer.q =
                             rd_kafka_q_keep(rk->rk_cgrp->rkcg_q);
+                        if (rk->rk_conf.enable_consumer_record_queue)
+                                rk->rk_consumer.recordq =
+                                    rd_kafka_consume_q_new(rk);
                 } else {
                         /* Legacy consumer */
                         rk->rk_consumer.q = rd_kafka_q_keep(rk->rk_rep);

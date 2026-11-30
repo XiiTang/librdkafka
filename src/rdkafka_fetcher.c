@@ -189,6 +189,13 @@ static void rd_kafka_fetch_reply_handle_partition_error(
     int64_t HighwaterMarkOffset,
     const rd_kafka_buf_t *request,
     rd_kafka_reply_target_t reply_target) {
+        rd_kafka_q_t batch;
+        rd_kafka_q_t *replyq = rktp->rktp_fetchq;
+
+        if (rkb->rkb_rk->rk_consumer.recordq) {
+                rd_kafka_q_init(&batch, rkb->rkb_rk);
+                replyq = &batch;
+        }
 
         rd_rkb_dbg(rkb, FETCH, "FETCHERR",
                    "%.*s [%" PRId32 "]: Fetch failed at %s: %s",
@@ -306,7 +313,7 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                     reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_partition : RD_KAFKA_PARTITION_UA,
                     0, NULL, 0);
                         rd_kafka_consumer_err_with_reply(
-                            rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                            replyq, rd_kafka_broker_id(rkb), err,
                             tver->version, NULL, rktp,
                             rktp->rktp_offsets.fetch_pos.offset, reply,
                             "Fetch from broker %" PRId32 " failed: %s",
@@ -321,7 +328,7 @@ static void rd_kafka_fetch_reply_handle_partition_error(
         case RD_KAFKA_RESP_ERR__PARTITION_EOF:
                 if (rkb->rkb_rk->rk_conf.enable_partition_eof)
                         rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                            replyq, rd_kafka_broker_id(rkb), err,
                             tver->version, NULL, rktp,
                             rktp->rktp_offsets.fetch_pos.offset,
                             "Fetch from broker %" PRId32
@@ -344,7 +351,7 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                     reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_partition : RD_KAFKA_PARTITION_UA,
                     0, NULL, 0);
                 rd_kafka_consumer_err_with_reply(
-                    rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                    replyq, rd_kafka_broker_id(rkb), err,
                     tver->version, NULL, rktp,
                     rktp->rktp_offsets.fetch_pos.offset, reply,
                     "Fetch from broker %" PRId32 " failed at %s: %s",
@@ -354,6 +361,11 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                 rd_free(reply);
                 }
                 break;
+        }
+
+        if (replyq == &batch) {
+                rd_kafka_toppar_fetch_publish(tver, rkb, &batch, NULL);
+                rd_kafka_q_destroy_owner(&batch);
         }
 
         /* Back off the next fetch for this partition */
@@ -1365,8 +1377,9 @@ rd_ts_t rd_kafka_toppar_fetch_decide(rd_kafka_toppar_t *rktp,
                  * errors if encountered. */
                 rktp->rktp_last_error = RD_KAFKA_RESP_ERR_NO_ERROR;
 
-                rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
-                                                version);
+                if (!rkb->rkb_rk->rk_consumer.recordq)
+                        rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
+                                                        version);
         }
 
 

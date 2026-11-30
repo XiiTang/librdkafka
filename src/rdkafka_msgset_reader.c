@@ -189,6 +189,9 @@ typedef struct rd_kafka_msgset_reader_s {
                                       *   is done.
                                       *   Refcount is not increased. */
 
+        rd_kafka_fetch_pos_t *msetr_position; /**< Shared with inner readers.
+                                              * Opt-in consumers stage it. */
+
         int64_t msetr_next_offset; /**< Next offset to fetch after
                                     *   this reader run is done.
                                     *   Optional: only used for special
@@ -231,7 +234,8 @@ static void rd_kafka_msgset_reader_init(rd_kafka_msgset_reader_t *msetr,
                                         rd_kafka_toppar_t *rktp,
                                         const struct rd_kafka_toppar_ver *tver,
                                         rd_kafka_aborted_txns_t *aborted_txns,
-                                        rd_kafka_q_t *par_rkq) {
+                                        rd_kafka_q_t *par_rkq,
+                                        rd_kafka_fetch_pos_t *position) {
 
         memset(msetr, 0, sizeof(*msetr));
 
@@ -259,6 +263,7 @@ static void rd_kafka_msgset_reader_init(rd_kafka_msgset_reader_t *msetr,
          * moving the messages and events in msetr_rkq to when
          * parsing is done. */
         msetr->msetr_par_rkq = par_rkq;
+        msetr->msetr_position = position;
 }
 
 
@@ -467,7 +472,7 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                     &inner_msetr, rkbufz, msetr->msetr_rktp, msetr->msetr_tver,
                     /* there is no aborted transaction
                      * support for MsgVersion < 2 */
-                    NULL, &msetr->msetr_rkq);
+                    NULL, &msetr->msetr_rkq, msetr->msetr_position);
 
                 inner_msetr.msetr_srcname = "compressed ";
 
@@ -656,7 +661,7 @@ rd_kafka_msgset_reader_msg_v0_1(rd_kafka_msgset_reader_t *msetr) {
          *       we cant perform this offset check here
          *       in that case. */
         if (!relative_offsets &&
-            hdr.Offset < rktp->rktp_offsets.fetch_pos.offset)
+            hdr.Offset < msetr->msetr_position->offset)
                 return RD_KAFKA_RESP_ERR_NO_ERROR; /* Continue with next msg */
 
         /* Handle compressed MessageSet */
@@ -755,7 +760,7 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
          * epoch is different it'll return an empty fetch (KIP-595). If we
          * checked it, it's possible to have a loop when moving from a broker
          * that supports leader epoch to one that doesn't. */
-        if (hdr.Offset < rktp->rktp_offsets.fetch_pos.offset) {
+        if (hdr.Offset < msetr->msetr_position->offset) {
                 rd_rkb_dbg(
                     msetr->msetr_rkb, MSG, "MSG",
                     "%s [%" PRId32
@@ -763,7 +768,7 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
                     "Skip %s < fetch %s",
                     rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
                     rd_kafka_fetch_pos2str(msetr_pos),
-                    rd_kafka_fetch_pos2str(rktp->rktp_offsets.fetch_pos));
+                    rd_kafka_fetch_pos2str(*msetr->msetr_position));
                 rd_kafka_buf_skip_to(rkbuf, message_end);
                 return RD_KAFKA_RESP_ERR_NO_ERROR; /* Continue with next msg */
         }
@@ -1135,7 +1140,7 @@ rd_kafka_msgset_reader_v2(rd_kafka_msgset_reader_t *msetr) {
                     hdr.BaseOffset, payload_size);
 
         /* If entire MessageSet contains old outdated offsets, skip it. */
-        if (LastOffset < rktp->rktp_offsets.fetch_pos.offset) {
+        if (LastOffset < msetr->msetr_position->offset) {
                 rd_kafka_buf_skip(rkbuf, payload_size);
                 goto done;
         }
@@ -1246,7 +1251,7 @@ rd_kafka_msgset_reader_peek_msg_version(rd_kafka_msgset_reader_t *msetr,
                            rd_slice_size(&rkbuf->rkbuf_reader));
 
                 if (Offset >=
-                    msetr->msetr_rktp->rktp_offsets.fetch_pos.offset) {
+                    msetr->msetr_position->offset) {
                         rd_kafka_consumer_err(
                             &msetr->msetr_rkq, msetr->msetr_broker_id,
                             RD_KAFKA_RESP_ERR__NOT_IMPLEMENTED,
@@ -1255,7 +1260,7 @@ rd_kafka_msgset_reader_peek_msg_version(rd_kafka_msgset_reader_t *msetr,
                             "at offset %" PRId64,
                             (int)*MagicBytep, Offset);
                         /* Skip message(set) */
-                        msetr->msetr_rktp->rktp_offsets.fetch_pos.offset =
+                        msetr->msetr_position->offset =
                             Offset + 1;
                 }
 
@@ -1342,7 +1347,7 @@ static void rd_kafka_msgset_reader_postproc(rd_kafka_msgset_reader_t *msetr,
                          * fetch offset. */
                         rd_kafka_q_fix_offsets(
                             &msetr->msetr_rkq,
-                            msetr->msetr_rktp->rktp_offsets.fetch_pos.offset,
+                            msetr->msetr_position->offset,
                             msetr->msetr_outer.offset - *last_offsetp);
                 }
         }
@@ -1407,11 +1412,11 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                             &msetr->msetr_rkq, msetr->msetr_broker_id,
                             RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
                             msetr->msetr_tver->version, NULL, rktp,
-                            rktp->rktp_offsets.fetch_pos.offset,
+                            msetr->msetr_position->offset,
                             "Message at offset %" PRId64
                             " might be too large to fetch, try increasing "
                             "receive.message.max.bytes",
-                            rktp->rktp_offsets.fetch_pos.offset);
+                            msetr->msetr_position->offset);
 
                 } else if (msetr->msetr_aborted_cnt > 0) {
                         /* Noop */
@@ -1446,22 +1451,30 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                        ? rd_kafka_compression2str(msetr->msetr_compression)
                        : "uncompressed");
 
-        /* Concat all messages&errors onto the parent's queue
-         * (the partition's fetch queue) */
-        if (rd_kafka_q_concat(msetr->msetr_par_rkq, &msetr->msetr_rkq) != -1) {
+        /* Inner readers still concatenate into their parent's temporary
+         * queue. Only the outer reader publishes to the partition. */
+        rd_bool_t publish = msetr->msetr_par_rkq == rktp->rktp_fetchq &&
+                            msetr->msetr_rkb->rkb_rk->rk_consumer.recordq;
+        if (publish ||
+            rd_kafka_q_concat(msetr->msetr_par_rkq, &msetr->msetr_rkq) != -1) {
                 /* Update partition's fetch offset based on
                  * last message's offest. */
                 if (likely(last_offset != -1))
-                        rktp->rktp_offsets.fetch_pos.offset = last_offset + 1;
+                        msetr->msetr_position->offset = last_offset + 1;
         }
 
         /* Adjust next fetch offset if outlier code has indicated
          * an even later next offset. */
-        if (msetr->msetr_next_offset > rktp->rktp_offsets.fetch_pos.offset)
-                rktp->rktp_offsets.fetch_pos.offset = msetr->msetr_next_offset;
+        if (msetr->msetr_next_offset > msetr->msetr_position->offset)
+                msetr->msetr_position->offset = msetr->msetr_next_offset;
 
-        rktp->rktp_offsets.fetch_pos.leader_epoch = msetr->msetr_leader_epoch;
+        msetr->msetr_position->leader_epoch = msetr->msetr_leader_epoch;
 
+        if (publish)
+                rd_kafka_toppar_fetch_publish(msetr->msetr_tver,
+                                               msetr->msetr_rkb,
+                                               &msetr->msetr_rkq,
+                                               msetr->msetr_position);
         rd_kafka_q_destroy_owner(&msetr->msetr_rkq);
 
         /* Skip remaining part of slice so caller can continue
@@ -1489,8 +1502,17 @@ rd_kafka_msgset_parse(rd_kafka_buf_t *rkbuf,
         rd_kafka_msgset_reader_t msetr;
         rd_kafka_resp_err_t err;
 
+        rd_kafka_fetch_pos_t staged;
+        rd_kafka_fetch_pos_t *position = &rktp->rktp_offsets.fetch_pos;
+
+        if (rkbuf->rkbuf_rkb->rkb_rk->rk_consumer.recordq) {
+                rd_kafka_toppar_lock(rktp);
+                staged = *position;
+                rd_kafka_toppar_unlock(rktp);
+                position = &staged;
+        }
         rd_kafka_msgset_reader_init(&msetr, rkbuf, rktp, tver, aborted_txns,
-                                    rktp->rktp_fetchq);
+                                    rktp->rktp_fetchq, position);
 
         /* Parse and handle the message set */
         err = rd_kafka_msgset_reader_run(&msetr);

@@ -1087,6 +1087,11 @@ static RD_INLINE RD_UNUSED int rd_kafka_op_version_outdated(rd_kafka_op_t *rko,
         return 0;
 }
 
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
+                                   rd_kafka_broker_t *broker,
+                                   rd_kafka_q_t *batch,
+                                   const rd_kafka_fetch_pos_t *position);
+
 void rd_kafka_toppar_offset_commit_result(
     rd_kafka_toppar_t *rktp,
     rd_kafka_resp_err_t err,

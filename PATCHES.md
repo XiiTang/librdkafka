@@ -462,3 +462,38 @@ fix, a single-thread Boundless reproduction (pool run
 `rt-44e6faa86411433f8c01e1b378d044b4`, Linux) showed the PID timer blocked on the
 broker mutex, Produce blocked on `rk`, and the callback's runtime wait never
 completing.
+
+## Boundless #1071: consumer-wide record prefetch
+
+Upstream 2.12.1 starts assigned fetchers on the group queue. A caller that
+splits partition queues to keep group callbacks moving grants each split its
+own full fetch allowance and can leave first replies on the group queue.
+`enable.consumer.record.queue` selects a single event-only destination at
+Fetch start while group, OffsetFetch and other control events keep their
+existing queue. The Fetch scheduler reads the forwarded counts and bytes as
+before. Responses already requested can pass the scheduling threshold.
+
+Upstream checks the request version before decoding and later concatenates
+the batch through the partition queue. A stop in between can unlink the
+destination, leaving an old reply in the private partition queue. The opt-in
+handoff checks the applied partition version, broker and active route under
+the partition and queue locks before publishing decoded records, versioned
+Fetch errors or EOF and committing their decoded position. Issued versions
+still filter delivery as upstream does. Deferred out-of-range position
+resets remain a separate control path (Boundless #1072).
+
+Upstream enqueues version barriers for accumulating batch readers and
+purges only a stale queue prefix. The opt-in event reader needs no batch
+barrier. Applied transitions retire the affected partition's obsolete ops
+throughout the shared queue and stop removes all its ops before unlinking.
+The opted-in source holds its forwarding lock through singleton insertion,
+so stop also reclaims notices that reached that route. Native destruction
+disables and empties the shared queue before broker decommissioning.
+
+Linux x86-64 regression 0160 (pool `rt-8fb24e22445b4ef7b12dbcc279bc78cb`)
+checks the first assignment's record route, selective retirement across 32
+completed Pauses, resumption at ordered offsets, and destruction with unread
+responses. It holds a broker reply after preliminary validation across stop
+and re-add and checks that only the replacement offset is published. The
+same run passed upstream regressions 0137 (batch barriers) and 0145
+(pause/resume).
