@@ -591,3 +591,19 @@ A full reply accepted before a regex subscription cached none of its matches,
 so setting a subscription that contains a regex clears `rk_ts_full_metadata`
 and the group's next join requests a new full reply, as Java requests a
 metadata update on a pattern subscription.
+
+Evidence for both properties: Linux x86-64 pool run
+`rt-955771829fae47329a6610fd3fce6a2f` built 2.12.1 with this patch
+(`914ec2bf`) and ran it against a Kafka 4.3.1 broker: `0000_unittests`
+(including the Metadata cache interest unit tests), every
+`0160_consumer_record_queue` subtest, `0137_barrier_batch_consume`,
+`0145_pause_resume_mock`, `0146_metadata_mock` and the other `0045` tests
+passed. `0045_subscribe_many_updates` "with rebalance callback" failed there
+while other broker tests ran in parallel: its direct all-topics Metadata
+request did not list the freshly created `topic99` within 5 s. That test sets
+neither property, and with both off every changed path keeps upstream
+behaviour. Run alone it passed 7 of 8 times on the patch
+(`rt-bf3109a2574e496b9bd9e1d3374624f4`, 2 of 3, the same 5 s wait failing;
+`rt-6d167c3511dd4ba9af2b6ae23226b2c4`, 5 of 5) and 8 of 8 on the base
+(`rt-30cb5f7643a540e791a41a16b3fbda37`, `rt-1f4f8fa7aab944429d3df26982c7d79b`),
+where the same wait took up to 4.3 s of its 5 s.
