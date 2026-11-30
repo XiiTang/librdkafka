@@ -741,6 +741,19 @@ void rd_kafka_metadata_cache_interest_subscription_set(
         rk->rk_metadata_cache.rkmc_interest_subscription =
             subscription ? rd_kafka_topic_partition_list_copy(subscription)
                          : NULL;
+        /* A full reply accepted before this subscription cached none of its
+         * regex matches, so the consumer group must not treat it as current
+         * full metadata: the next join requests a new one, as Java requests
+         * a metadata update on a pattern subscription. */
+        if (subscription) {
+                int i;
+                for (i = 0; i < subscription->cnt; i++) {
+                        if (*subscription->elems[i].topic == '^') {
+                                rk->rk_ts_full_metadata = 0;
+                                break;
+                        }
+                }
+        }
         if (rd_kafka_metadata_cache_interest_sweep(rk))
                 rd_kafka_metadata_cache_propagate_changes(rk);
         rd_kafka_wrunlock(rk);

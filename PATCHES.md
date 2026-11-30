@@ -587,3 +587,7 @@ same locked update that stamps a new full-reply generation, for regex entries
 the new reply no longer lists. The 1 s timer keeps ordinary expiry only.
 `_WAIT_CACHE` hints are unchanged; they are inserted only for topics that
 already have an interest.
+A full reply accepted before a regex subscription cached none of its matches,
+so setting a subscription that contains a regex clears `rk_ts_full_metadata`
+and the group's next join requests a new full reply, as Java requests a
+metadata update on a pattern subscription.

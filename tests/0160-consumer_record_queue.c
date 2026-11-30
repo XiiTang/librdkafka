@@ -943,8 +943,9 @@ static rd_kafka_t *interest_consumer(const char *bootstrap,
         test_conf_init(&conf, NULL, 60);
         test_conf_set(conf, "bootstrap.servers", bootstrap);
         test_conf_set(conf, "metadata.cache.interest", "true");
-        /* Ordinary expiry cannot remove an entry during the test. */
-        test_conf_set(conf, "metadata.max.age.ms", "3600000");
+        /* Ordinary expiry cannot remove an entry during the test. Kept
+         * below 2,147,483 ms: librdkafka multiplies it by 1000 in an int. */
+        test_conf_set(conf, "metadata.max.age.ms", "1800000");
         test_conf_set(conf, "enable.auto.commit", "false");
         test_conf_set(conf, "auto.offset.reset", "earliest");
         return test_create_consumer(group, NULL, conf, NULL);
@@ -1026,6 +1027,11 @@ static void test_cache_regex_subscription(void) {
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(cluster, "other-1", 2, 1));
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(cluster, "other-2", 2, 1));
         rk = interest_consumer(bootstrap, "cache-regex");
+        /* A full reply accepted before the subscription caches no match;
+         * the group still requests one of its own. */
+        TEST_CALL_ERR__(rd_kafka_metadata(rk, 1, NULL, &md, 5000));
+        rd_kafka_metadata_destroy(md);
+        TEST_ASSERT(!cache_has(rk, "rx-1"), "unsubscribed regex match cached");
         test_consumer_subscribe(rk, "^rx-.*");
         test_consumer_wait_assignment(rk, rd_true);
 
