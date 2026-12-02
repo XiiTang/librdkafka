@@ -660,3 +660,12 @@ base, at 1,205 ms (`rt-7248b7b11309496fb29ffa04a1c48b64`): an intermittent
 mock-cluster delay, not this patch. Pool run
 `rt-2663238a858641c58e64dab9d711ce34` reran `0000` and `0160` through the
 corrected wrapper, which counts `RDUT: PASS` lines for `0000`: exit 0.
+
+## Explicit epoch-zero timestamp
+
+Upstream's legacy timestamp argument maps zero to the producer clock. The
+opt-in exact tag passes zero through the common native message constructor.
+The legacy variadic tag and single and batch APIs retain their clock default.
+Boundless's Produce adapter uses this tag through Rust `BaseRecord`.
+The Boundless Kafka test `epoch_zero_and_an_omitted_produce_timestamp_are_distinct`
+checks the timestamps on consumed records and the original delivery reports.

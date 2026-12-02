@@ -231,6 +231,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
                                          int *errnop,
                                          rd_kafka_headers_t *hdrs,
                                          int64_t timestamp,
+                                         rd_bool_t timestamp_exact,
                                          rd_ts_t now) {
         rd_kafka_msg_t *rkm;
         size_t hdrs_size = 0;
@@ -273,7 +274,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
 
         memset(&rkm->rkm_u.producer, 0, sizeof(rkm->rkm_u.producer));
 
-        if (timestamp)
+        if (timestamp_exact || timestamp)
                 rkm->rkm_timestamp = timestamp;
         else
                 rkm->rkm_timestamp = rd_uclock() / 1000;
@@ -330,7 +331,7 @@ int rd_kafka_msg_new(rd_kafka_topic_t *rkt,
         /* Create message */
         rkm = rd_kafka_msg_new0(rkt, force_partition, msgflags, payload, len,
                                 key, keylen, msg_opaque, &err, &errnox, NULL, 0,
-                                rd_clock());
+                                rd_false, rd_clock());
         if (unlikely(!rkm)) {
                 /* errno is already set by msg_new() */
                 rd_kafka_set_last_error(err, errnox);
@@ -386,6 +387,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         rd_kafka_headers_t *hdrs     = NULL;
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
+        rd_bool_t timestamp_exact    = rd_false;
         size_t i;
 
         if (unlikely(rd_kafka_check_produce(rk, &error)))
@@ -444,6 +446,8 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
                         break;
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
+                case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
+                        timestamp_exact = vu->vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = vu->u.i64;
                         break;
 
@@ -500,7 +504,8 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         rkm = rd_kafka_msg_new0(
             rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
             rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len, rkm->rkm_opaque, &err,
-            NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, rd_clock());
+            NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, timestamp_exact,
+            rd_clock());
 
         if (unlikely(err)) {
                 error = rd_kafka_error_new(err, "Failed to produce message: %s",
@@ -572,6 +577,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
         rd_kafka_headers_t *hdrs     = NULL;
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
+        rd_bool_t timestamp_exact    = rd_false;
 
         if (unlikely((err = rd_kafka_check_produce(rk, NULL))))
                 return err;
@@ -625,6 +631,8 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                         break;
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
+                case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
+                        timestamp_exact = vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = va_arg(ap, int64_t);
                         break;
 
@@ -675,7 +683,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                     rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
                     rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len,
                     rkm->rkm_opaque, &err, NULL, app_hdrs ? app_hdrs : hdrs,
-                    rkm->rkm_timestamp, rd_clock());
+                    rkm->rkm_timestamp, timestamp_exact, rd_clock());
 
         if (unlikely(err)) {
                 rd_kafka_topic_destroy0(rkt);
@@ -797,7 +805,7 @@ int rd_kafka_produce_batch(rd_kafka_topic_t *app_rkt,
                     msgflags, rkmessages[i].payload, rkmessages[i].len,
                     rkmessages[i].key, rkmessages[i].key_len,
                     rkmessages[i]._private, &rkmessages[i].err, NULL, NULL,
-                    utc_now, now);
+                    utc_now, rd_false, now);
                 if (unlikely(!rkm)) {
                         if (rkmessages[i].err == RD_KAFKA_RESP_ERR__QUEUE_FULL)
                                 all_err = rkmessages[i].err;

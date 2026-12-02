@@ -1188,6 +1188,7 @@ typedef enum rd_kafka_vtype_t {
         RD_KAFKA_VTYPE_HEADER,    /**< (const char *, const void *, ssize_t)
                                    *   Message Header */
         RD_KAFKA_VTYPE_HEADERS,   /**< (rd_kafka_headers_t *) Headers list */
+        RD_KAFKA_VTYPE_TIMESTAMP_EXACT, /**< (int64_t) UTC milliseconds, including zero */
 } rd_kafka_vtype_t;
 
 
