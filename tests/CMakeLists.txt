@@ -168,6 +168,7 @@ set(
     0187-legacy_msgset_fetch_mock.c
     0190-share_consumer_telemetry.c
     0191-ipv6_nodename_mock.c
+    0199-seek_during_end_lookup.c
     8000-idle.cpp
     8001-fetch_from_follower_mock_manual.c
     test.c
