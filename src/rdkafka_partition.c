@@ -1556,28 +1556,8 @@ void rd_kafka_toppar_next_offset_handle(rd_kafka_toppar_t *rktp,
                 return;
         }
 
-        /* Adjust by TAIL count if, if wanted */
-        if (rktp->rktp_query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE) {
-                int64_t orig_offset = next_pos.offset;
-                int64_t tail_cnt    = llabs(rktp->rktp_query_pos.offset -
-                                            RD_KAFKA_OFFSET_TAIL_BASE);
-
-                if (tail_cnt > next_pos.offset)
-                        next_pos.offset = 0;
-                else
-                        next_pos.offset -= tail_cnt;
-
-                rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
-                             "OffsetReply for topic %s [%" PRId32
-                             "]: "
-                             "offset %" PRId64
-                             ": adjusting for "
-                             "OFFSET_TAIL(%" PRId64 "): effective %s",
-                             rktp->rktp_rkt->rkt_topic->str,
-                             rktp->rktp_partition, orig_offset, tail_cnt,
-                             rd_kafka_fetch_pos2str(next_pos));
-        }
-
+        /* A concrete position is absolute: a Tail selector is settled by
+         * its own ListOffsets reply (rd_kafka_toppar_handle_Offset()). */
         rd_kafka_toppar_set_next_fetch_position(rktp, next_pos);
 
         rd_kafka_toppar_set_fetch_state(rktp, RD_KAFKA_TOPPAR_FETCH_ACTIVE);
@@ -1637,6 +1617,7 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
         rd_kafka_toppar_t *rktp = opaque;
         rd_kafka_topic_partition_list_t *offsets;
         rd_kafka_topic_partition_t *rktpar;
+        rd_kafka_fetch_pos_t pos;
         int actions = 0;
 
         rd_kafka_toppar_lock(rktp);
@@ -1804,10 +1785,29 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                      rd_kafka_topic_partition_get_leader_epoch(rktpar));
 
 
-        rd_kafka_toppar_next_offset_handle(
-            rktp, RD_KAFKA_FETCH_POS(
-                      rktpar->offset,
-                      rd_kafka_topic_partition_get_leader_epoch(rktpar)));
+        pos = RD_KAFKA_FETCH_POS(
+            rktpar->offset, rd_kafka_topic_partition_get_leader_epoch(rktpar));
+
+        /* The one place a Tail selector becomes a position: the end offset
+         * this reply returned less the requested count, floored at zero.
+         * Every other concrete position, such as a leader-epoch truncation
+         * correction, is absolute. */
+        if (rktp->rktp_query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE &&
+            pos.offset >= 0) {
+                int64_t tail_cnt = llabs(rktp->rktp_query_pos.offset -
+                                         RD_KAFKA_OFFSET_TAIL_BASE);
+                pos.offset       = tail_cnt > pos.offset ? 0
+                                                         : pos.offset - tail_cnt;
+                rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
+                             "OffsetReply for topic %.*s [%" PRId32
+                             "]: adjusting for OFFSET_TAIL(%" PRId64
+                             "): effective %s",
+                             RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                             rktp->rktp_partition, tail_cnt,
+                             rd_kafka_fetch_pos2str(pos));
+        }
+
+        rd_kafka_toppar_next_offset_handle(rktp, pos);
         rd_kafka_toppar_unlock(rktp);
 
         rd_kafka_topic_partition_list_destroy(offsets);
