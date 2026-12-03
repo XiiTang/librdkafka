@@ -298,10 +298,12 @@ static void test_beginning_queries_leader(void) {
 }
 
 /**
- * A fatal error replaces an assignment change by clearing the assignment:
- * the clear is performed, a nonempty request is refused with _FATAL, a full
- * unassign gets the clear's own result and an empty incremental call is
- * acknowledged.
+ * A fatal error replaces an assignment change by clearing the assignment.
+ * An incremental_unassign() of exactly the current assignment is what the
+ * clear does and keeps its success; a nonempty assign() and an
+ * incremental_unassign() the clear does not match are refused with _FATAL;
+ * a full unassign gets the clear's own result and an empty incremental call
+ * is acknowledged.
  */
 static void test_assign_substituted_by_fatal(void) {
         const char *bootstrap;
@@ -326,6 +328,16 @@ static void test_assign_substituted_by_fatal(void) {
         TEST_CALL_ERR__(rd_kafka_test_fatal_error(
             rk, RD_KAFKA_RESP_ERR__FENCED, "fenced before assignment"));
 
+        /* The clear removes exactly the named partitions. */
+        error = rd_kafka_incremental_unassign(rk, list);
+        TEST_ASSERT(!error,
+                    "a matching incremental_unassign() was refused: %s",
+                    rd_kafka_error_string(error));
+        TEST_CALL_ERR__(rd_kafka_assignment(rk, &assignment));
+        TEST_ASSERT(assignment->cnt == 0,
+                    "the forced clear left %d partitions", assignment->cnt);
+        rd_kafka_topic_partition_list_destroy(assignment);
+
         err = rd_kafka_assign(rk, list);
         TEST_ASSERT(err == RD_KAFKA_RESP_ERR__FATAL,
                     "a substituted assign() answered %s",
@@ -338,7 +350,7 @@ static void test_assign_substituted_by_fatal(void) {
         error = rd_kafka_incremental_unassign(rk, list);
         TEST_ASSERT(error && rd_kafka_error_code(error) ==
                                  RD_KAFKA_RESP_ERR__FATAL,
-                    "a substituted incremental_unassign() answered %s",
+                    "an unmatched incremental_unassign() answered %s",
                     error ? rd_kafka_error_name(error) : "success");
         rd_kafka_error_destroy(error);
 
