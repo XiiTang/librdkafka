@@ -145,6 +145,7 @@ set(
     0152-rebootstrap.c
     0153-memberid.c
     0160-consumer_record_queue.c
+    0161-position_currency.c
     8000-idle.cpp
     8001-fetch_from_follower_mock_manual.c
     test.c

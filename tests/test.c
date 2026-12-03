@@ -274,6 +274,7 @@ _TEST_DECL(0151_purge_brokers_mock);
 _TEST_DECL(0152_rebootstrap_local);
 _TEST_DECL(0153_memberid);
 _TEST_DECL(0160_consumer_record_queue);
+_TEST_DECL(0161_position_currency);
 
 /* Manual tests */
 _TEST_DECL(8000_idle);
@@ -544,6 +545,7 @@ struct test tests[] = {
     _TEST(0152_rebootstrap_local, TEST_F_LOCAL),
     _TEST(0153_memberid, 0, TEST_BRKVER(0, 4, 0, 0)),
     _TEST(0160_consumer_record_queue, TEST_F_LOCAL),
+    _TEST(0161_position_currency, TEST_F_LOCAL),
 
     /* Manual tests */
     _TEST(8000_idle, TEST_F_MANUAL),
