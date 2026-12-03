@@ -311,7 +311,6 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                 rktp->rktp_offsets.fetch_pos.leader_epoch = -1;
                 rd_kafka_offset_reset_fetch(rktp, rd_kafka_broker_id(rkb),
                                             err_pos, err, tver->version,
-                                            request,
                                             "fetch failed due to requested "
                                             "offset not available on the "
                                             "broker");

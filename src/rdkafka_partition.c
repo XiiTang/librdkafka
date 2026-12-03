@@ -1327,10 +1327,10 @@ static void rd_kafka_toppar_broker_migrate(rd_kafka_toppar_t *rktp,
         rktp->rktp_next_broker = new_rkb;
 
         /* The old route's Fetch request no longer selects this partition,
-         * also if the same broker serves it again later; a definitive reset
-         * it deferred is discarded at application. */
-        rktp->rktp_fetch_request       = NULL;
-        rktp->rktp_fetch_reset_version = 0;
+         * also if the same broker serves it again later. A definitive reset
+         * it already handed off still belongs to the applied position and
+         * keeps the fetch gate closed until it is applied. */
+        rktp->rktp_fetch_request = NULL;
 
         /* If next_broker is set it means there is already an async
          * migration op going on and we should not send a new one
