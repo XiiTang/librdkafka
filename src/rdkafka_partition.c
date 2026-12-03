@@ -2071,9 +2071,6 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
         } else if (!RD_KAFKA_TOPPAR_FETCH_IS_STARTED(rktp->rktp_fetch_state)) {
                 err = RD_KAFKA_RESP_ERR__STATE;
                 goto err_reply;
-        } else if (pos.offset == RD_KAFKA_OFFSET_STORED) {
-                err = RD_KAFKA_RESP_ERR__INVALID_ARG;
-                goto err_reply;
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version, &removed);
@@ -2546,6 +2543,15 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_seek(rd_kafka_toppar_t *rktp,
                                             rd_kafka_fetch_pos_t pos,
                                             rd_kafka_replyq_t replyq) {
         int32_t version;
+
+        /* Stored needs a committed-offset lookup that only a start performs.
+         * Refuse it before issuing a version: an issued version makes
+         * dequeue discard the records of the unchanged applied position.
+         * The submitter owns \p replyq on every path. */
+        if (pos.offset == RD_KAFKA_OFFSET_STORED) {
+                rd_kafka_replyq_destroy(&replyq);
+                return RD_KAFKA_RESP_ERR__INVALID_ARG;
+        }
 
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
