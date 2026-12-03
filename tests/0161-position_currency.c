@@ -308,6 +308,7 @@ static void test_assign_substituted_by_fatal(void) {
         rd_kafka_topic_partition_list_t *list, *empty, *assignment;
         rd_kafka_queue_t *records;
         rd_kafka_error_t *error;
+        rd_kafka_resp_err_t err;
         rd_kafka_t *rk;
 
         SUB_TEST_QUICK();
@@ -321,8 +322,10 @@ static void test_assign_substituted_by_fatal(void) {
         TEST_CALL_ERR__(rd_kafka_test_fatal_error(
             rk, RD_KAFKA_RESP_ERR__FENCED, "fenced before assignment"));
 
-        TEST_ASSERT(rd_kafka_assign(rk, list) == RD_KAFKA_RESP_ERR__FATAL,
-                    "a substituted assign() did not answer _FATAL");
+        err = rd_kafka_assign(rk, list);
+        TEST_ASSERT(err == RD_KAFKA_RESP_ERR__FATAL,
+                    "a substituted assign() answered %s",
+                    rd_kafka_err2name(err));
         TEST_CALL_ERR__(rd_kafka_assignment(rk, &assignment));
         TEST_ASSERT(assignment->cnt == 0,
                     "the forced clear left %d partitions", assignment->cnt);

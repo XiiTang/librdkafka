@@ -648,7 +648,8 @@ static void test_conditions_reset_error(void) {
                         codes[1] == RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART,
                     "events %s, %s", rd_kafka_err2name(codes[0]),
                     rd_kafka_err2name(codes[1]));
-        wait_fetch_state(rk, topic, 0, RD_KAFKA_TOPPAR_FETCH_NONE);
+        /* A terminal reset stops the fetcher in its own recoverable state. */
+        wait_fetch_state(rk, topic, 0, RD_KAFKA_TOPPAR_FETCH_RESET_ERROR);
         c = read_conditions(rk, topic, 0);
         TEST_ASSERT(c.start == RD_KAFKA_RESP_ERR_NO_ERROR,
                     "stopped start kept %s", rd_kafka_err2name(c.start));
