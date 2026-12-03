@@ -780,3 +780,20 @@ queries the leader, forced-clear assignment results incl. a matching
 `incremental_unassign()`, Tail resolved once);
 upstream `0137` for #5213. Boundless drives the stale-reply paths through its
 own wire relay regressions.
+
+Evidence, Linux x86-64, Debug static build, classic and consumer group
+protocols (tree of this branch's tip; code identical to the tested
+`eb46d645`): pool run `rt-fab07b3d1cc34b0e83066079e2b96167` passed `0117`,
+`0139`, `0147` (consumer only) and `0161` under both protocols;
+`rt-a43b0d0bde734f229a88b32ab2236989` passed `0029` against a Kafka 4.3.1
+broker under both protocols; `rt-3cd4443de7b1455da861eb4650eee4f0` passed
+`0015`, `0034`, `0034_mock` and upstream `0137`; `rt-953079e40be84cd8940f6b8e50ae691d`
+and `rt-9fe17d1b861741be976795d4f4614d9b` passed `0104`, `0143`, `0145`,
+`0146`, `0148` and `0160` (13 subtests) classic, and `0143`/`0145`/`0146`/`0148`
+consumer. Two consumer-protocol failures occur on the unpatched base
+`a24ab676` the same way and are not caused by these patches: `0104` "with
+follower down" close timeout (`rt-fbe001cced5e4451bac244513c457e93`) and
+`0160` `test_cache_regex_subscription` timeout
+(`rt-fad0348cc16047febd3489c13ea9200d`). Boundless's Kafka module with real
+peers passed 270 tests including its kafka-2 regressions on Windows
+(`rt-93bec61202994a58a3d6c3d104aa690a`).
