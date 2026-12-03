@@ -376,49 +376,6 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
 }
 
 
-/**
- * @brief Request a started partition stop and mark it as awaiting a stop reply.
- *
- * rktp_started is cleared only when the stop reply is served, so a second
- * removal pass may see rktp_started while the first stop is still outstanding.
- * Keep the outstanding-stop state on the assignment thread instead of peeking
- * at the broker thread's fetch state.
- */
-static void rd_kafka_assignment_request_stop(rd_kafka_assignment_t *assignment,
-                                             rd_kafka_toppar_t *rktp,
-                                             rd_kafka_q_t *stop_replyq) {
-        if (!rktp->rktp_started || rktp->rktp_wait_stop)
-                return;
-
-        rd_assert(assignment->started_cnt > 0);
-        rd_kafka_toppar_lock(rktp);
-        rktp->rktp_wait_stop = rd_true;
-        rd_kafka_toppar_unlock(rktp);
-        assignment->wait_stop_cnt++;
-        rd_kafka_toppar_op_fetch_stop(rktp, RD_KAFKA_REPLYQ(stop_replyq, 0));
-}
-
-
-/**
- * @brief Mark a stop reply as served for the partition.
- */
-static void rd_kafka_assignment_complete_stop(rd_kafka_assignment_t *assignment,
-                                              rd_kafka_toppar_t *rktp) {
-        rd_assert(assignment->wait_stop_cnt > 0);
-        assignment->wait_stop_cnt--;
-
-        rd_assert(rktp->rktp_wait_stop);
-        rd_kafka_toppar_lock(rktp);
-        rktp->rktp_wait_stop = rd_false;
-        rd_kafka_toppar_unlock(rktp);
-
-        rd_assert(rktp->rktp_started);
-        rktp->rktp_started = rd_false;
-
-        rd_assert(assignment->started_cnt > 0);
-        assignment->started_cnt--;
-}
-
 static void rd_kafka_share_assignment_serve_removals(rd_kafka_t *rk) {
         rd_kafka_topic_partition_t *rktpar;
 
@@ -476,7 +433,9 @@ static void rd_kafka_assignment_request_stop(rd_kafka_assignment_t *assignment,
                 return;
 
         rd_assert(assignment->started_cnt > 0);
+        rd_kafka_toppar_lock(rktp);
         rktp->rktp_wait_stop = rd_true;
+        rd_kafka_toppar_unlock(rktp);
         assignment->wait_stop_cnt++;
         rd_kafka_toppar_op_fetch_stop(rktp, RD_KAFKA_REPLYQ(stop_replyq, 0));
 }
@@ -491,7 +450,9 @@ static void rd_kafka_assignment_complete_stop(rd_kafka_assignment_t *assignment,
         assignment->wait_stop_cnt--;
 
         rd_assert(rktp->rktp_wait_stop);
+        rd_kafka_toppar_lock(rktp);
         rktp->rktp_wait_stop = rd_false;
+        rd_kafka_toppar_unlock(rktp);
 
         rd_assert(rktp->rktp_started);
         rktp->rktp_started = rd_false;

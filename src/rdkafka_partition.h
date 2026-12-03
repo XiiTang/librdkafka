@@ -417,10 +417,8 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                    *   track of whether the toppar has
                                    *   been started or not. */
         rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
-                                   *   outstanding. This is used by the
-                                   *   assignment code to avoid counting
-                                   *   more than one stop reply for the
-                                   *   toppar. */
+                                   *   outstanding. Updated under rktp_lock
+                                   *   for the record publication check. */
         const void *rktp_validation_request; /**< The selected
                                               *   OffsetForLeaderEpoch
                                               *   request context: set when
@@ -451,10 +449,6 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                            *   does not fetch at that version
                                            *   until the reset is applied.
                                            *   Protected by rktp_lock. */
-        rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
-                                   *   outstanding. Updated under rktp_lock
-                                   *   for the record publication check. */
-
         rd_kafka_replyq_t rktp_replyq; /* Current replyq+version
                                         * for propagating
                                         * major operations, e.g.,
