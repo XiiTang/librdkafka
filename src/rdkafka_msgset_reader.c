@@ -189,8 +189,11 @@ typedef struct rd_kafka_msgset_reader_s {
                                       *   is done.
                                       *   Refcount is not increased. */
 
-        rd_kafka_fetch_pos_t *msetr_position; /**< Shared with inner readers.
-                                              * Opt-in consumers stage it. */
+        rd_kafka_fetch_pos_t *msetr_position; /**< Shared with inner readers:
+                                              * the staged position the
+                                              * outer reader publishes. */
+
+        const rd_kafka_buf_t *msetr_request; /**< Originating Fetch request */
 
         int64_t msetr_next_offset; /**< Next offset to fetch after
                                     *   this reader run is done.
@@ -1452,9 +1455,9 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                        : "uncompressed");
 
         /* Inner readers still concatenate into their parent's temporary
-         * queue. Only the outer reader publishes to the partition. */
-        rd_bool_t publish = msetr->msetr_par_rkq == rktp->rktp_fetchq &&
-                            msetr->msetr_rkb->rkb_rk->rk_consumer.recordq;
+         * queue. Only the outer reader publishes to the partition, through
+         * the final Fetch check. */
+        rd_bool_t publish = msetr->msetr_par_rkq == rktp->rktp_fetchq;
         if (publish ||
             rd_kafka_q_concat(msetr->msetr_par_rkq, &msetr->msetr_rkq) != -1) {
                 /* Update partition's fetch offset based on
@@ -1473,6 +1476,7 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
         if (publish)
                 rd_kafka_toppar_fetch_publish(msetr->msetr_tver,
                                                msetr->msetr_rkb,
+                                               msetr->msetr_request,
                                                &msetr->msetr_rkq,
                                                msetr->msetr_position);
         rd_kafka_q_destroy_owner(&msetr->msetr_rkq);
@@ -1503,16 +1507,15 @@ rd_kafka_msgset_parse(rd_kafka_buf_t *rkbuf,
         rd_kafka_resp_err_t err;
 
         rd_kafka_fetch_pos_t staged;
-        rd_kafka_fetch_pos_t *position = &rktp->rktp_offsets.fetch_pos;
 
-        if (rkbuf->rkbuf_rkb->rkb_rk->rk_consumer.recordq) {
-                rd_kafka_toppar_lock(rktp);
-                staged = *position;
-                rd_kafka_toppar_unlock(rktp);
-                position = &staged;
-        }
+        /* Decode against a staged copy of the cursor: only the final
+         * publication of a current reply installs it. */
+        rd_kafka_toppar_lock(rktp);
+        staged = rktp->rktp_offsets.fetch_pos;
+        rd_kafka_toppar_unlock(rktp);
         rd_kafka_msgset_reader_init(&msetr, rkbuf, rktp, tver, aborted_txns,
-                                    rktp->rktp_fetchq, position);
+                                    rktp->rktp_fetchq, &staged);
+        msetr.msetr_request = request;
 
         /* Parse and handle the message set */
         err = rd_kafka_msgset_reader_run(&msetr);

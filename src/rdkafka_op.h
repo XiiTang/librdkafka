@@ -428,6 +428,10 @@ struct rd_kafka_op_s {
                         rd_kafka_fetch_pos_t pos;
                         int32_t broker_id; /**< Originating broker, or -1 */
                         char *reason;
+                        /** Fetch reset: applied op version and owned
+                         *  reference to the originating request. */
+                        int32_t version;
+                        rd_kafka_buf_t *request;
                 } offset_reset;
 
                 struct {

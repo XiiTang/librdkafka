@@ -775,12 +775,91 @@ static rd_kafka_op_res_t rd_kafka_offset_reset_op_cb(rd_kafka_t *rk,
                                                      rd_kafka_q_t *rkq,
                                                      rd_kafka_op_t *rko) {
         rd_kafka_toppar_t *rktp = rko->rko_rktp;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: nothing to apply. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY)
+                return RD_KAFKA_OP_RES_HANDLED;
+
         rd_kafka_toppar_lock(rktp);
         rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
                               rko->rko_u.offset_reset.pos, rko->rko_err, "%s",
                               rko->rko_u.offset_reset.reason);
         rd_kafka_toppar_unlock(rktp);
         return RD_KAFKA_OP_RES_HANDLED;
+}
+
+static rd_kafka_op_res_t
+rd_kafka_offset_reset_fetch_op_cb(rd_kafka_t *rk,
+                                  rd_kafka_q_t *rkq,
+                                  rd_kafka_op_t *rko) {
+        rd_kafka_toppar_t *rktp  = rko->rko_rktp;
+        rd_kafka_buf_t *request  = rko->rko_u.offset_reset.request;
+        int32_t version          = rko->rko_u.offset_reset.version;
+
+        rko->rko_u.offset_reset.request = NULL;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: release the request only. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY) {
+                rd_kafka_buf_destroy(request);
+                return RD_KAFKA_OP_RES_HANDLED;
+        }
+
+        rd_kafka_toppar_lock(rktp);
+        if (rktp->rktp_fetch_reset_version == version)
+                rktp->rktp_fetch_reset_version = 0;
+        /* Apply the policy only to the position the Fetch was for. */
+        if (version == rktp->rktp_op_version &&
+            rktp->rktp_fetch_request == request && !rktp->rktp_wait_stop)
+                rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
+                                      rko->rko_u.offset_reset.pos,
+                                      rko->rko_err, "%s",
+                                      rko->rko_u.offset_reset.reason);
+        else
+                rd_kafka_dbg(rk, TOPIC, "OFFSET",
+                             "%s [%" PRId32
+                             "]: ignoring Fetch offset reset for a replaced "
+                             "position (v%" PRId32 ", current v%" PRId32 ")",
+                             rktp->rktp_rkt->rkt_topic->str,
+                             rktp->rktp_partition, version,
+                             rktp->rktp_op_version);
+        rd_kafka_toppar_unlock(rktp);
+
+        rd_kafka_buf_destroy(request);
+        return RD_KAFKA_OP_RES_HANDLED;
+}
+
+/**
+ * @brief Hand a definitive Fetch error of the current position to the main
+ *        thread's auto.offset.reset policy. The op owns a reference to the
+ *        originating request, whose selection stays the partition's until
+ *        the op is applied, the route migrates or the position is replaced;
+ *        the partition does not fetch at \p version meanwhile.
+ *
+ * @locality broker thread
+ * @locks_required rd_kafka_toppar_lock(rktp), with the Fetch checked current
+ */
+void rd_kafka_offset_reset_fetch(rd_kafka_toppar_t *rktp,
+                                 int32_t broker_id,
+                                 rd_kafka_fetch_pos_t err_pos,
+                                 rd_kafka_resp_err_t err,
+                                 int32_t version,
+                                 rd_kafka_buf_t *request,
+                                 const char *reason) {
+        rd_kafka_op_t *rko =
+            rd_kafka_op_new(RD_KAFKA_OP_OFFSET_RESET | RD_KAFKA_OP_CB);
+        rko->rko_op_cb                    = rd_kafka_offset_reset_fetch_op_cb;
+        rko->rko_err                      = err;
+        rko->rko_rktp                     = rd_kafka_toppar_keep(rktp);
+        rko->rko_u.offset_reset.broker_id = broker_id;
+        rko->rko_u.offset_reset.pos       = err_pos;
+        rko->rko_u.offset_reset.reason    = rd_strdup(reason);
+        rko->rko_u.offset_reset.version   = version;
+        rd_kafka_buf_keep(request);
+        rko->rko_u.offset_reset.request = request;
+        rktp->rktp_fetch_reset_version  = version;
+        rd_kafka_q_enq(rktp->rktp_ops, rko);
 }
 
 /**

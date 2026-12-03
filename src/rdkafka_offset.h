@@ -130,6 +130,13 @@ void rd_kafka_offset_store_term(rd_kafka_toppar_t *rktp,
 rd_kafka_resp_err_t rd_kafka_offset_store_stop(rd_kafka_toppar_t *rktp);
 void rd_kafka_offset_store_init(rd_kafka_toppar_t *rktp);
 
+void rd_kafka_offset_reset_fetch(rd_kafka_toppar_t *rktp,
+                                 int32_t broker_id,
+                                 rd_kafka_fetch_pos_t err_pos,
+                                 rd_kafka_resp_err_t err,
+                                 int32_t version,
+                                 rd_kafka_buf_t *request,
+                                 const char *reason);
 void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                            int32_t broker_id,
                            rd_kafka_fetch_pos_t err_pos,

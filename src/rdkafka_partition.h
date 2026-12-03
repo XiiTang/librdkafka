@@ -409,6 +409,22 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                    *   This is used by cgrp to keep
                                    *   track of whether the toppar has
                                    *   been started or not. */
+        const rd_kafka_buf_t *rktp_fetch_request; /**< The Fetch request
+                                                    *   selected for this
+                                                    *   partition's current
+                                                    *   route: set when a
+                                                    *   request including it
+                                                    *   is built, detached on
+                                                    *   migration. Identity
+                                                    *   only, not owned.
+                                                    *   Protected by
+                                                    *   rktp_lock. */
+        int32_t rktp_fetch_reset_version; /**< Applied op version a pending
+                                           *   definitive Fetch reset was
+                                           *   taken at, or 0. The partition
+                                           *   does not fetch at that version
+                                           *   until the reset is applied.
+                                           *   Protected by rktp_lock. */
         rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
                                    *   outstanding. Updated under rktp_lock
                                    *   for the record publication check. */
@@ -1098,8 +1114,13 @@ static RD_INLINE RD_UNUSED int rd_kafka_op_version_outdated(rd_kafka_op_t *rko,
 }
 
 void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp);
-void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
+rd_bool_t rd_kafka_toppar_fetch_current(const rd_kafka_toppar_t *rktp,
+                                        const struct rd_kafka_toppar_ver *tver,
+                                        const rd_kafka_broker_t *broker,
+                                        const rd_kafka_buf_t *request);
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *tver,
                                    rd_kafka_broker_t *broker,
+                                   const rd_kafka_buf_t *request,
                                    rd_kafka_q_t *batch,
                                    const rd_kafka_fetch_pos_t *position);
 

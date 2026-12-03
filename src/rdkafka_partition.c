@@ -228,32 +228,61 @@ static void rd_kafka_toppar_op_version_bump(
 }
 
 
-/* Final Fetch handoff for the opt-in record queue. The applied version
- * fences publication after stop applies. While a stop is outstanding a
- * replacement assignment may already have attached its route for notices.
- * The issued version remains
- * a dequeue check because a refused Seek can advance it without applying. */
-void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *request,
+/**
+ * @brief The one check that a Fetch reply still belongs to the partition's
+ *        current position: the request's partition handle and applied op
+ *        version, the handling broker, the request selected for that route
+ *        (a later request on the same route, or a migration, replaces it)
+ *        and no assignment-owned stop outstanding.
+ *
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+rd_bool_t rd_kafka_toppar_fetch_current(const rd_kafka_toppar_t *rktp,
+                                        const struct rd_kafka_toppar_ver *tver,
+                                        const rd_kafka_broker_t *broker,
+                                        const rd_kafka_buf_t *request) {
+        return tver->rktp == rktp &&
+               tver->version == rktp->rktp_op_version &&
+               rktp->rktp_broker == broker &&
+               rktp->rktp_fetch_request == request && !rktp->rktp_wait_stop;
+}
+
+
+/* Final Fetch handoff for records and Fetch notices, on the stock fetch
+ * queue and the opt-in record queue alike: the decoder staged them and its
+ * position, and only a reply still current
+ * (rd_kafka_toppar_fetch_current()) publishes them and installs the cursor.
+ * While a stop is outstanding a replacement assignment may already have
+ * attached its route. The issued version remains a dequeue check because an
+ * issued Seek can be applied later. */
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *tver,
                                    rd_kafka_broker_t *broker,
+                                   const rd_kafka_buf_t *request,
                                    rd_kafka_q_t *batch,
                                    const rd_kafka_fetch_pos_t *position) {
-        rd_kafka_toppar_t *rktp = request->rktp;
+        rd_kafka_toppar_t *rktp = tver->rktp;
         rd_kafka_q_t *source = rktp->rktp_fetchq;
         rd_kafka_q_t *recordq = rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
 
         rd_kafka_toppar_lock(rktp);
-        if (request->version == rktp->rktp_op_version &&
-            rktp->rktp_broker == broker && !rktp->rktp_wait_stop) {
-                rd_kafka_q_lock(source);
-                if (source->rkq_fwdq == recordq) {
-                        rd_kafka_q_lock(recordq);
-                        if (rd_kafka_q_ready(recordq) &&
-                            rd_kafka_q_concat0(recordq, batch, 0) != -1 &&
-                            position)
+        if (rd_kafka_toppar_fetch_current(rktp, tver, broker, request)) {
+                if (!recordq) {
+                        if (rd_kafka_q_concat(source, batch) != -1 && position)
                                 rktp->rktp_offsets.fetch_pos = *position;
-                        rd_kafka_q_unlock(recordq);
+                } else {
+                        rd_kafka_q_lock(source);
+                        if (source->rkq_fwdq == recordq) {
+                                rd_kafka_q_lock(recordq);
+                                if (rd_kafka_q_ready(recordq) &&
+                                    rd_kafka_q_concat0(recordq, batch, 0) !=
+                                        -1 &&
+                                    position)
+                                        rktp->rktp_offsets.fetch_pos =
+                                            *position;
+                                rd_kafka_q_unlock(recordq);
+                        }
+                        rd_kafka_q_unlock(source);
                 }
-                rd_kafka_q_unlock(source);
         }
         rd_kafka_toppar_unlock(rktp);
 }
@@ -1296,6 +1325,12 @@ static void rd_kafka_toppar_broker_migrate(rd_kafka_toppar_t *rktp,
         if (rktp->rktp_next_broker)
                 rd_kafka_broker_destroy(rktp->rktp_next_broker);
         rktp->rktp_next_broker = new_rkb;
+
+        /* The old route's Fetch request no longer selects this partition,
+         * also if the same broker serves it again later; a definitive reset
+         * it deferred is discarded at application. */
+        rktp->rktp_fetch_request       = NULL;
+        rktp->rktp_fetch_reset_version = 0;
 
         /* If next_broker is set it means there is already an async
          * migration op going on and we should not send a new one
