@@ -833,20 +833,20 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
         if (pos.offset == RD_KAFKA_OFFSET_INVALID) {
                 /* Error, auto.offset.reset tells us to error out. */
                 if (broker_id != RD_KAFKA_NODEID_UA)
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s (broker %" PRId32 ")",
                             reason, rd_kafka_err2str(err), broker_id);
                 else
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s", reason,
                             rd_kafka_err2str(err));
 
-                rd_kafka_toppar_set_fetch_state(rktp,
-                                                RD_KAFKA_TOPPAR_FETCH_NONE);
+                rd_kafka_toppar_set_fetch_state(
+                    rktp, RD_KAFKA_TOPPAR_FETCH_RESET_ERROR);
 
         } else if (pos.offset == RD_KAFKA_OFFSET_BEGINNING &&
                    rktp->rktp_lo_offset >= 0) {

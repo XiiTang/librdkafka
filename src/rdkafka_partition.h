@@ -297,6 +297,11 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                 RD_KAFKA_TOPPAR_FETCH_NONE = 0,
                 RD_KAFKA_TOPPAR_FETCH_STOPPING,
                 RD_KAFKA_TOPPAR_FETCH_STOPPED,
+                /* auto.offset.reset=error ended a started fetcher: it does
+                 * not fetch and waits for an explicit position (Seek),
+                 * a new start or a stop. Only that terminal reset enters
+                 * it, unlike NONE for a never-started fetcher. */
+                RD_KAFKA_TOPPAR_FETCH_RESET_ERROR,
                 RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY,
                 RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT,
                 RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT,

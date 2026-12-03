@@ -206,10 +206,15 @@ static RD_INLINE RD_UNUSED void rd_kafka_q_disable0(rd_kafka_q_t *rkq,
 #define rd_kafka_q_disable(rkq) rd_kafka_q_disable0(rkq, 1 /*lock*/)
 
 int rd_kafka_q_purge0(rd_kafka_q_t *rkq, int do_lock);
+typedef enum {
+        RD_KAFKA_Q_EXTRACT_OUTDATED, /**< Ops older than \p version */
+        RD_KAFKA_Q_EXTRACT_ALL,      /**< Every op of the partition */
+        RD_KAFKA_Q_EXTRACT_TERMINAL, /**< Terminal reset notices */
+} rd_kafka_q_extract_t;
 void rd_kafka_q_extract_toppar(rd_kafka_q_t *rkq,
                                rd_kafka_toppar_t *rktp,
                                int32_t version,
-                               rd_bool_t stopping,
+                               rd_kafka_q_extract_t which,
                                struct rd_kafka_op_head_s *removed);
 #define rd_kafka_q_purge(rkq) rd_kafka_q_purge0(rkq, 1 /*lock*/)
 void rd_kafka_q_purge_toppar_version(rd_kafka_q_t *rkq,

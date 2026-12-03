@@ -38,9 +38,13 @@
 
 #include "rdunittest.h"
 
-const char *rd_kafka_fetch_states[] = {"none",        "stopping",
-                                       "stopped",     "offset-query",
-                                       "offset-wait", "validate-epoch-wait",
+const char *rd_kafka_fetch_states[] = {"none",
+                                       "stopping",
+                                       "stopped",
+                                       "reset-error",
+                                       "offset-query",
+                                       "offset-wait",
+                                       "validate-epoch-wait",
                                        "active"};
 
 
@@ -208,7 +212,8 @@ static void rd_kafka_toppar_op_version_bump(
                 rd_kafka_q_lock(source);
                 if (source->rkq_fwdq == recordq)
                         rd_kafka_q_extract_toppar(recordq, rktp, version,
-                                                   rd_false, removed);
+                                                   RD_KAFKA_Q_EXTRACT_OUTDATED,
+                                                   removed);
                 rd_kafka_q_unlock(source);
                 /* Event polling checks versions on dequeue. A barrier op is
                  * only needed by readers accumulating a native batch. */
@@ -263,6 +268,34 @@ static void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed) 
 }
 
 
+/**
+ * @brief Retire this partition's queued terminal reset notices from the
+ *        queue its fetch queue currently delivers to (stock forwarding or
+ *        the shared record route). An accepted start, stop or Seek
+ *        supersedes the terminal state they report. Notices a reader already
+ *        took, or that an earlier route holds, stay observations.
+ *
+ * Producers of these notices hold the partition lock, so none can be added
+ * while this runs.
+ *
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+static void
+rd_kafka_toppar_retire_terminal_notices(rd_kafka_toppar_t *rktp,
+                                        struct rd_kafka_op_head_s *removed) {
+        rd_kafka_q_t *dest = rd_kafka_q_keep(rktp->rktp_fetchq);
+        rd_kafka_q_t *next;
+
+        while ((next = rd_kafka_q_fwd_get(dest, 1 /*lock*/))) {
+                rd_kafka_q_destroy(dest);
+                dest = next;
+        }
+        rd_kafka_q_extract_toppar(dest, rktp, 0, RD_KAFKA_Q_EXTRACT_TERMINAL,
+                                  removed);
+        rd_kafka_q_destroy(dest);
+}
+
+
 /* Assignment removal also runs for partitions that never started fetching.
  * The source lock serializes singleton publication with extraction and unlink.
  * A started partition awaiting stop cannot publish through a replacement route.
@@ -273,8 +306,8 @@ void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp) {
 
         rd_kafka_q_lock(source);
         if (source->rkq_fwdq) {
-                rd_kafka_q_extract_toppar(source->rkq_fwdq, rktp, 0, rd_true,
-                                           &removed);
+                rd_kafka_q_extract_toppar(source->rkq_fwdq, rktp, 0,
+                                           RD_KAFKA_Q_EXTRACT_ALL, &removed);
                 rd_kafka_q_fwd_set0(source, NULL, 0, 0);
         }
         rd_kafka_q_unlock(source);
@@ -1647,10 +1680,24 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                                               rktp->rktp_query_pos, err,
                                               "failed to query logical offset");
 
-                        if (rktp->rktp_rkt->rkt_rk->rk_conf
-                                .consumer_partition_conditions &&
-                            rktp->rktp_fetch_state !=
-                                RD_KAFKA_TOPPAR_FETCH_NONE) {
+                        if (rktp->rktp_fetch_state ==
+                            RD_KAFKA_TOPPAR_FETCH_RESET_ERROR) {
+                                /* Second observation of the terminal
+                                 * reset: it shares that notice's
+                                 * lifetime. */
+                                rd_kafka_consumer_err_terminal(
+                                    rktp, rkb->rkb_nodeid, err,
+                                    (rktp->rktp_query_pos.offset <=
+                                             RD_KAFKA_OFFSET_TAIL_BASE
+                                         ? rktp->rktp_query_pos.offset -
+                                               RD_KAFKA_OFFSET_TAIL_BASE
+                                         : rktp->rktp_query_pos.offset),
+                                    "Failed to query logical offset %s: %s",
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        } else if (rktp->rktp_rkt->rkt_rk->rk_conf
+                                       .consumer_partition_conditions) {
                                 /* The reset either scheduled another
                                  * lookup, which is read through
                                  * rd_kafka_position_conditions(), or
@@ -1900,6 +1947,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+        rd_kafka_toppar_retire_terminal_notices(rktp, &removed);
         /* A new start replaces the previous one. */
         rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
@@ -2017,6 +2065,9 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                 rd_kafka_timer_stop(&rktp->rktp_rkt->rkt_rk->rk_timers,
                                     &rktp->rktp_offset_query_tmr, 1 /*lock*/);
 
+        /* Retire terminal notices before a stock route is unlinked. */
+        rd_kafka_toppar_retire_terminal_notices(rktp, &removed);
+
         /* The opt-in route belongs to the assignment. */
         if (!rktp->rktp_rkt->rkt_rk->rk_consumer.recordq)
                 rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
@@ -2031,7 +2082,7 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
         /* Stop offset store (possibly async).
          * NOTE: will call .._stopped() if store finishes immediately,
          *       so no more operations after this call! */
-        if (rktp->rktp_rkt->rkt_rk->rk_consumer.recordq) {
+        if (!TAILQ_EMPTY(&removed)) {
                 rd_kafka_toppar_unlock(rktp);
                 rd_kafka_toppar_destroy_retired(&removed);
                 rd_kafka_toppar_lock(rktp);
@@ -2068,12 +2119,21 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
         if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_STOPPING) {
                 err = RD_KAFKA_RESP_ERR__PREV_IN_PROGRESS;
                 goto err_reply;
+        } else if (rktp->rktp_fetch_state ==
+                   RD_KAFKA_TOPPAR_FETCH_RESET_ERROR) {
+                /* A terminal reset waits for this explicit position, unless
+                 * the assignment is already retiring the partition. */
+                if (rktp->rktp_wait_stop) {
+                        err = RD_KAFKA_RESP_ERR__STATE;
+                        goto err_reply;
+                }
         } else if (!RD_KAFKA_TOPPAR_FETCH_IS_STARTED(rktp->rktp_fetch_state)) {
                 err = RD_KAFKA_RESP_ERR__STATE;
                 goto err_reply;
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+        rd_kafka_toppar_retire_terminal_notices(rktp, &removed);
         /* A seek replaces the start, also when it stays in OFFSET_QUERY. */
         rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 

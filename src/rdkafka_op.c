@@ -577,23 +577,17 @@ void rd_kafka_q_op_err(rd_kafka_q_t *q, rd_kafka_resp_err_t err,
  *
  * @sa rd_kafka_q_op_err()
  */
-void rd_kafka_consumer_err_with_reply(rd_kafka_q_t *rkq,
-                           int32_t broker_id,
-                           rd_kafka_resp_err_t err,
-                           int32_t version,
-                           const char *topic,
-                           rd_kafka_toppar_t *rktp,
-                           int64_t offset,
-                           const rd_kafka_broker_reply_t *reply,
-                           const char *fmt,
-                           ...) {
-        va_list ap;
-        char buf[2048];
+static rd_kafka_op_t *
+rd_kafka_consumer_err_new(rd_kafka_q_t *rkq,
+                          int32_t broker_id,
+                          rd_kafka_resp_err_t err,
+                          int32_t version,
+                          const char *topic,
+                          rd_kafka_toppar_t *rktp,
+                          int64_t offset,
+                          const rd_kafka_broker_reply_t *reply,
+                          const char *buf) {
         rd_kafka_op_t *rko;
-
-        va_start(ap, fmt);
-        rd_vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
 
         rko                   = rd_kafka_op_new(RD_KAFKA_OP_CONSUMER_ERR);
         rko->rko_version      = version;
@@ -610,8 +604,68 @@ void rd_kafka_consumer_err_with_reply(rd_kafka_q_t *rkq,
                     (rd_kafka_topic_t *)rd_kafka_lwtopic_new(rkq->rkq_rk,
                                                              topic);
 
+        return rko;
+}
 
-        rd_kafka_q_enq(rkq, rko);
+void rd_kafka_consumer_err_with_reply(rd_kafka_q_t *rkq,
+                           int32_t broker_id,
+                           rd_kafka_resp_err_t err,
+                           int32_t version,
+                           const char *topic,
+                           rd_kafka_toppar_t *rktp,
+                           int64_t offset,
+                           const rd_kafka_broker_reply_t *reply,
+                           const char *fmt,
+                           ...) {
+        va_list ap;
+        char buf[2048];
+
+        va_start(ap, fmt);
+        rd_vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+
+        rd_kafka_q_enq(rkq,
+                       rd_kafka_consumer_err_new(rkq, broker_id, err, version,
+                                                 topic, rktp, offset, reply,
+                                                 buf));
+}
+
+
+/**
+ * @brief Enqueue a terminal auto.offset.reset notice for \p rktp on its
+ *        fetch queue.
+ *
+ * The notice is unversioned so Pause/Resume barriers keep it while the
+ * partition stays in the terminal reset state, and marked so the stock head
+ * purge stops at it and the partition's accepted start, stop or Seek
+ * retires it (rd_kafka_toppar_retire_terminal_notices()). While an
+ * assignment-owned stop is outstanding the reply that produced it belongs to
+ * the retiring fetcher, and a replacement may already route this queue, so
+ * nothing is enqueued.
+ *
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+void rd_kafka_consumer_err_terminal(rd_kafka_toppar_t *rktp,
+                                    int32_t broker_id,
+                                    rd_kafka_resp_err_t err,
+                                    int64_t offset,
+                                    const char *fmt,
+                                    ...) {
+        va_list ap;
+        char buf[2048];
+        rd_kafka_op_t *rko;
+
+        if (rktp->rktp_wait_stop)
+                return;
+
+        va_start(ap, fmt);
+        rd_vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+
+        rko = rd_kafka_consumer_err_new(rktp->rktp_fetchq, broker_id, err, 0,
+                                        NULL, rktp, offset, NULL, buf);
+        rko->rko_u.err.terminal = rd_true;
+        rd_kafka_q_enq(rktp->rktp_fetchq, rko);
 }
 
 

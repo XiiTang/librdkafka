@@ -248,14 +248,18 @@ int rd_kafka_q_purge0(rd_kafka_q_t *rkq, int do_lock) {
 void rd_kafka_q_extract_toppar(rd_kafka_q_t *rkq,
                                rd_kafka_toppar_t *rktp,
                                int32_t version,
-                               rd_bool_t stopping,
+                               rd_kafka_q_extract_t which,
                                struct rd_kafka_op_head_s *removed) {
         rd_kafka_op_t *rko, *next;
 
         rd_kafka_q_lock(rkq);
         TAILQ_FOREACH_SAFE(rko, &rkq->rkq_q, rko_link, next) {
                 if (rko->rko_rktp == rktp &&
-                    (stopping || rd_kafka_op_version_outdated(rko, version))) {
+                    (which == RD_KAFKA_Q_EXTRACT_ALL ||
+                     (which == RD_KAFKA_Q_EXTRACT_OUTDATED &&
+                      rd_kafka_op_version_outdated(rko, version)) ||
+                     (which == RD_KAFKA_Q_EXTRACT_TERMINAL &&
+                      rd_kafka_op_is_terminal_notice(rko)))) {
                         rd_kafka_q_deq0(rkq, rko);
                         TAILQ_INSERT_TAIL(removed, rko, rko_link);
                 }
@@ -291,8 +295,11 @@ void rd_kafka_q_purge_toppar_version(rd_kafka_q_t *rkq,
 
         /* Move ops to temporary queue and then destroy them from there
          * without locks to avoid lock-ordering problems in op_destroy() */
+        /* A terminal reset notice outlives the version barrier: it is
+         * retired by the partition's accepted position change. */
         while ((rko = TAILQ_FIRST(&rkq->rkq_q)) && rko->rko_rktp &&
-               rko->rko_rktp == rktp && rko->rko_version < version) {
+               rko->rko_rktp == rktp && rko->rko_version < version &&
+               !rd_kafka_op_is_terminal_notice(rko)) {
                 TAILQ_REMOVE(&rkq->rkq_q, rko, rko_link);
                 TAILQ_INSERT_TAIL(&tmpq, rko, rko_link);
                 cnt++;

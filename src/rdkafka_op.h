@@ -380,6 +380,11 @@ struct rd_kafka_op_s {
                         int fatal; /**< This was a ERR__FATAL error that has
                                     *   been translated to the fatal error
                                     *   code. */
+                        rd_bool_t terminal; /**< Unversioned terminal
+                                             *   auto.offset.reset notice:
+                                             *   see
+                                             *   rd_kafka_consumer_err_terminal()
+                                             */
                 } err;             /* used for ERR and CONSUMER_ERR */
 
                 struct {
@@ -783,6 +788,18 @@ void rd_kafka_consumer_err(rd_kafka_q_t *rkq,
                            int64_t offset,
                            const char *fmt,
                            ...) RD_FORMAT(printf, 8, 9);
+
+void rd_kafka_consumer_err_terminal(rd_kafka_toppar_t *rktp,
+                                    int32_t broker_id,
+                                    rd_kafka_resp_err_t err,
+                                    int64_t offset,
+                                    const char *fmt,
+                                    ...) RD_FORMAT(printf, 5, 6);
+
+/** A terminal auto.offset.reset notice and its ListOffsets companion. */
+#define rd_kafka_op_is_terminal_notice(rko)                                    \
+        ((rko)->rko_type == RD_KAFKA_OP_CONSUMER_ERR &&                        \
+         (rko)->rko_u.err.terminal)
 
 void rd_kafka_consumer_err_with_reply(rd_kafka_q_t *rkq,
                            int32_t broker_id,
