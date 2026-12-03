@@ -5917,11 +5917,39 @@ static void rd_kafka_cgrp_timeout_scan(rd_kafka_cgrp_t *rkcg, rd_ts_t now) {
 static void rd_kafka_cgrp_handle_assign_op(rd_kafka_cgrp_t *rkcg,
                                            rd_kafka_op_t *rko) {
         rd_kafka_error_t *error = NULL;
+        /* The answer to the original call when a forced clear replaced it:
+         * chosen after the clear has been performed and served. */
+        rd_kafka_resp_err_t refused = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         if (rd_kafka_fatal_error_code(rkcg->rkcg_rk) ||
             rkcg->rkcg_flags & RD_KAFKA_CGRP_F_TERMINATE) {
                 /* Treat all assignments as unassign when a fatal error is
-                 * raised or the cgrp is terminating. */
+                 * raised or the cgrp is terminating.
+                 *
+                 * The clear answers the original call only where it did
+                 * what that call asked: a full assign(NULL) or assign([])
+                 * gets the clear's own result, an empty incremental call
+                 * names nothing and is acknowledged, and an
+                 * incremental_unassign() whose partitions are exactly the
+                 * current assignment, which the clear removes, keeps its
+                 * success (the revoke callback of a closing cooperative
+                 * consumer). A nonempty assign() or incremental_assign(),
+                 * or an incremental_unassign() the clear does not match,
+                 * is refused: _FATAL after a fatal error, _STATE while
+                 * terminating. */
+                const rd_kafka_topic_partition_list_t *named =
+                    rko->rko_u.assign.partitions;
+                rd_bool_t fulfilled =
+                    !named || named->cnt == 0 ||
+                    (rko->rko_u.assign.method ==
+                         RD_KAFKA_ASSIGN_METHOD_INCR_UNASSIGN &&
+                     !rd_kafka_topic_partition_list_cmp(
+                         named, rkcg->rkcg_rk->rk_consumer.assignment.all,
+                         rd_kafka_topic_partition_cmp));
+                if (!fulfilled)
+                        refused = rd_kafka_fatal_error_code(rkcg->rkcg_rk)
+                                      ? RD_KAFKA_RESP_ERR__FATAL
+                                      : RD_KAFKA_RESP_ERR__STATE;
 
                 rd_kafka_dbg(rkcg->rkcg_rk, CGRP | RD_KAFKA_DBG_CONSUMER,
                              "ASSIGN",
@@ -6002,6 +6030,27 @@ static void rd_kafka_cgrp_handle_assign_op(rd_kafka_cgrp_t *rkcg,
                 /* If call succeeded serve the assignment */
                 if (!error)
                         rd_kafka_assignment_serve(rkcg->rkcg_rk);
+        }
+
+        if (refused) {
+                if (error)
+                        rd_kafka_error_destroy(error);
+                if (refused == RD_KAFKA_RESP_ERR__FATAL) {
+                        char errstr[256];
+                        rd_kafka_resp_err_t fatal = rd_kafka_fatal_error(
+                            rkcg->rkcg_rk, errstr, sizeof(errstr));
+                        error = rd_kafka_error_new(
+                            refused,
+                            "Consumer has raised a fatal error (%s: %s): the "
+                            "requested assignment change was replaced by "
+                            "clearing the assignment",
+                            rd_kafka_err2name(fatal), errstr);
+                } else
+                        error = rd_kafka_error_new(
+                            refused,
+                            "Consumer is terminating: the requested "
+                            "assignment change was replaced by clearing the "
+                            "assignment");
         }
 
         if (error) {
