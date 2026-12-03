@@ -81,6 +81,7 @@ typedef struct rd_kafka_broker_monitor_s {
 struct rd_kafka_broker_s { /* rd_kafka_broker_t */
         TAILQ_ENTRY(rd_kafka_broker_s) rkb_link;
 
+        uint64_t rkb_runtime_id;
         int32_t rkb_nodeid; /**< Broker Node Id, read only. */
 #define RD_KAFKA_NODEID_UA -1
 
@@ -681,6 +682,12 @@ void rd_kafka_broker_fail(rd_kafka_broker_t *rkb,
                           rd_kafka_resp_err_t err,
                           const char *fmt,
                           ...) RD_FORMAT(printf, 4, 5);
+void rd_kafka_broker_fail_with_reply(rd_kafka_broker_t *rkb,
+                          int level,
+                          rd_kafka_resp_err_t err,
+                          const rd_kafka_broker_reply_t *reply,
+                          const char *fmt,
+                          ...) RD_FORMAT(printf, 5, 6);
 
 void rd_kafka_broker_conn_closed(rd_kafka_broker_t *rkb,
                                  rd_kafka_resp_err_t err,

@@ -122,6 +122,7 @@ rd_kafka_fetch_pos_make(int64_t offset,
 #else
 #define RD_KAFKA_FETCH_POS0(offset, leader_epoch, validated)                   \
         rd_kafka_fetch_pos_make(offset, leader_epoch, validated)
+
 #endif
 
 #define RD_KAFKA_FETCH_POS(offset, leader_epoch)                               \
@@ -303,6 +304,11 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                 RD_KAFKA_TOPPAR_FETCH_NONE = 0,
                 RD_KAFKA_TOPPAR_FETCH_STOPPING,
                 RD_KAFKA_TOPPAR_FETCH_STOPPED,
+                /* auto.offset.reset=error ended a started fetcher: it does
+                 * not fetch and waits for an explicit position (Seek),
+                 * a new start or a stop. Only that terminal reset enters
+                 * it, unlike NONE for a never-started fetcher. */
+                RD_KAFKA_TOPPAR_FETCH_RESET_ERROR,
                 RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY,
                 RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT,
                 RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT,
@@ -391,6 +397,13 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
         char *rktp_offset_path; /* Path to offset file */
         FILE *rktp_offset_fp;   /* Offset file pointer */
 
+        rd_kafka_resp_err_t rktp_offset_query_err; /**< Last error handled
+                                                    *   for the current
+                                                    *   unresolved start
+                                                    *   lookup that is still
+                                                    *   being retried.
+                                                    *   Protected by
+                                                    *   rktp_lock. */
         rd_kafka_resp_err_t rktp_last_error; /**< Last Fetch error.
                                               *   Used for suppressing
                                               *   reoccuring errors.
@@ -408,6 +421,39 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                    *   assignment code to avoid counting
                                    *   more than one stop reply for the
                                    *   toppar. */
+        const void *rktp_validation_request; /**< The selected
+                                              *   OffsetForLeaderEpoch
+                                              *   request context: set when
+                                              *   validation is armed,
+                                              *   settled by its reply. It is
+                                              *   the in-flight validation.
+                                              *   Identity only, not owned.
+                                              *   Protected by rktp_lock. */
+        const void *rktp_offset_lookup; /**< The selected logical
+                                         *   ListOffsets lookup context:
+                                         *   set when a lookup is armed,
+                                         *   settled by its reply. Identity
+                                         *   only, not owned. Protected by
+                                         *   rktp_lock. */
+        const rd_kafka_buf_t *rktp_fetch_request; /**< The Fetch request
+                                                    *   selected for this
+                                                    *   partition's current
+                                                    *   route: set when a
+                                                    *   request including it
+                                                    *   is built, detached on
+                                                    *   migration. Identity
+                                                    *   only, not owned.
+                                                    *   Protected by
+                                                    *   rktp_lock. */
+        int32_t rktp_fetch_reset_version; /**< Applied op version a pending
+                                           *   definitive Fetch reset was
+                                           *   taken at, or 0. The partition
+                                           *   does not fetch at that version
+                                           *   until the reset is applied.
+                                           *   Protected by rktp_lock. */
+        rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
+                                   *   outstanding. Updated under rktp_lock
+                                   *   for the record publication check. */
 
         rd_kafka_replyq_t rktp_replyq; /* Current replyq+version
                                         * for propagating
@@ -446,8 +492,6 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
 #define RD_KAFKA_TOPPAR_F_ASSIGNED                                             \
         0x2000 /**< Toppar is part of the consumer                             \
                 *   assignment. */
-#define RD_KAFKA_TOPPAR_F_VALIDATING                                           \
-        0x4000 /**< Toppar is currently requesting validation. */
 
         /*
          * Timers
@@ -512,6 +556,7 @@ typedef struct rd_kafka_topic_partition_private_s {
         int32_t leader_epoch;
         /** Topic id. */
         rd_kafka_Uuid_t topic_id;
+        rd_kafka_broker_reply_t *reply;
 } rd_kafka_topic_partition_private_t;
 
 
@@ -638,6 +683,10 @@ rd_kafka_toppar_t *rd_kafka_toppar_desired_get(rd_kafka_topic_t *rkt,
 void rd_kafka_toppar_desired_add0(rd_kafka_toppar_t *rktp);
 rd_kafka_toppar_t *rd_kafka_toppar_desired_add(rd_kafka_topic_t *rkt,
                                                int32_t partition);
+rd_kafka_resp_err_t rd_kafka_partition_population_admit(rd_kafka_t *rk,
+                                                        int32_t cnt,
+                                                        const char *what);
+void rd_kafka_partition_population_release(rd_kafka_t *rk, int32_t cnt);
 void rd_kafka_toppar_desired_link(rd_kafka_toppar_t *rktp);
 void rd_kafka_toppar_desired_unlink(rd_kafka_toppar_t *rktp);
 void rd_kafka_toppar_desired_del(rd_kafka_toppar_t *rktp);
@@ -673,9 +722,15 @@ rd_ts_t rd_kafka_broker_consumer_toppar_serve(rd_kafka_broker_t *rkb,
                                               rd_kafka_toppar_t *rktp);
 
 
+void rd_kafka_toppar_lookup_release(void *lookup);
 void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
-                                  rd_kafka_replyq_t replyq);
+                                  rd_kafka_replyq_t replyq,
+                                  void *lookup);
 
+rd_bool_t rd_kafka_toppar_seek_correction(rd_kafka_toppar_t *rktp,
+                                          rd_kafka_fetch_pos_t pos,
+                                          struct rd_kafka_op_head_s *removed);
+void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed);
 void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                                     rd_kafka_fetch_pos_t query_pos,
                                     int backoff_ms);
@@ -992,6 +1047,9 @@ const char *rd_kafka_topic_partition_list_str(
     size_t dest_size,
     int fmt_flags);
 
+void rd_kafka_topic_partition_set_broker_reply(
+    rd_kafka_topic_partition_t *partition, rd_kafka_broker_t *broker,
+    const rd_kafka_buf_t *request, int16_t code);
 void rd_kafka_topic_partition_list_update(
     rd_kafka_topic_partition_list_t *dst,
     const rd_kafka_topic_partition_list_t *src);
@@ -1111,6 +1169,17 @@ static RD_INLINE RD_UNUSED int rd_kafka_op_version_outdated(rd_kafka_op_t *rko,
         return 0;
 }
 
+void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp);
+rd_bool_t rd_kafka_toppar_fetch_current(const rd_kafka_toppar_t *rktp,
+                                        const struct rd_kafka_toppar_ver *tver,
+                                        const rd_kafka_broker_t *broker,
+                                        const rd_kafka_buf_t *request);
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *tver,
+                                   rd_kafka_broker_t *broker,
+                                   const rd_kafka_buf_t *request,
+                                   rd_kafka_q_t *batch,
+                                   const rd_kafka_fetch_pos_t *position);
+
 void rd_kafka_toppar_offset_commit_result(
     rd_kafka_toppar_t *rktp,
     rd_kafka_resp_err_t err,
@@ -1216,5 +1285,9 @@ rd_kafka_topic_partition_list_t *rd_kafka_topic_partition_list_difference_by_id(
 rd_kafka_topic_partition_list_t *
 rd_kafka_topic_partition_list_union_by_id(rd_kafka_topic_partition_list_t *a,
                                           rd_kafka_topic_partition_list_t *b);
+
+void rd_kafka_topic_partition_list_clear_replies(rd_kafka_topic_partition_list_t *);
+
+void rd_kafka_topic_partition_copy_broker_reply(rd_kafka_topic_partition_t *, const rd_kafka_topic_partition_t *);
 
 #endif /* _RDKAFKA_PARTITION_H_ */

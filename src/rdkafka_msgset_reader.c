@@ -116,7 +116,9 @@ typedef struct rd_kafka_aborted_txn_start_offsets_s {
         rd_avl_node_t avl_node;
         int64_t pid;
         int offsets_idx;
-        rd_list_t offsets;
+        int offsets_cnt;  /**< Start offsets in \p offsets */
+        int offsets_size; /**< Allocated elements of \p offsets */
+        int64_t *offsets; /**< Grown with the start offsets added */
 } rd_kafka_aborted_txn_start_offsets_t;
 
 
@@ -187,6 +189,12 @@ typedef struct rd_kafka_msgset_reader_s {
                                       *   is done.
                                       *   Refcount is not increased. */
 
+        rd_kafka_fetch_pos_t *msetr_position; /**< Shared with inner readers:
+                                              * the staged position the
+                                              * outer reader publishes. */
+
+        const rd_kafka_buf_t *msetr_request; /**< Originating Fetch request */
+
         int64_t msetr_next_offset; /**< Next offset to fetch after
                                     *   this reader run is done.
                                     *   Optional: only used for special
@@ -229,7 +237,8 @@ static void rd_kafka_msgset_reader_init(rd_kafka_msgset_reader_t *msetr,
                                         rd_kafka_toppar_t *rktp,
                                         const struct rd_kafka_toppar_ver *tver,
                                         rd_kafka_aborted_txns_t *aborted_txns,
-                                        rd_kafka_q_t *par_rkq) {
+                                        rd_kafka_q_t *par_rkq,
+                                        rd_kafka_fetch_pos_t *position) {
 
         memset(msetr, 0, sizeof(*msetr));
 
@@ -257,6 +266,7 @@ static void rd_kafka_msgset_reader_init(rd_kafka_msgset_reader_t *msetr,
          * moving the messages and events in msetr_rkq to when
          * parsing is done. */
         msetr->msetr_par_rkq = par_rkq;
+        msetr->msetr_position = position;
 }
 
 
@@ -287,8 +297,8 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                 uint64_t outlenx = 0;
 
                 /* Decompress Message payload */
-                iov.iov_base = rd_gz_decompress(compressed,
-                                                (int)compressed_size, &outlenx);
+                iov.iov_base = rd_gz_decompress_bounded(compressed,
+                                                (int)compressed_size, &outlenx, msetr->msetr_rkb->rkb_rk->rk_conf.recv_max_msg_size);
                 if (unlikely(!iov.iov_base)) {
                         rd_rkb_dbg(msetr->msetr_rkb, MSG, "GZIP",
                                    "Failed to decompress Gzip "
@@ -327,8 +337,8 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
 
                         inbuf = inbuf + snappy_java_hdrlen;
                         inlen -= snappy_java_hdrlen;
-                        iov.iov_base = rd_kafka_snappy_java_uncompress(
-                            inbuf, inlen, &iov.iov_len, errstr, sizeof(errstr));
+                        iov.iov_base = rd_kafka_snappy_java_uncompress_bounded(
+                            inbuf, inlen, &iov.iov_len, errstr, sizeof(errstr), msetr->msetr_rkb->rkb_rk->rk_conf.recv_max_msg_size);
 
                         if (unlikely(!iov.iov_base)) {
                                 rd_rkb_dbg(msetr->msetr_rkb, MSG, "SNAPPY",
@@ -364,6 +374,7 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                                 goto err;
                         }
 
+                        if (iov.iov_len > (size_t)msetr->msetr_rkb->rkb_rk->rk_conf.recv_max_msg_size) {err=RD_KAFKA_RESP_ERR__BAD_COMPRESSION; goto err;}
                         /* Allocate output buffer for uncompressed data */
                         iov.iov_base = rd_malloc(iov.iov_len);
                         if (unlikely(!iov.iov_base)) {
@@ -464,7 +475,7 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                     &inner_msetr, rkbufz, msetr->msetr_rktp, msetr->msetr_tver,
                     /* there is no aborted transaction
                      * support for MsgVersion < 2 */
-                    NULL, &msetr->msetr_rkq);
+                    NULL, &msetr->msetr_rkq, msetr->msetr_position);
 
                 inner_msetr.msetr_srcname = "compressed ";
 
@@ -710,8 +721,8 @@ rd_kafka_msgset_reader_msg_v0_1(rd_kafka_msgset_reader_t *msetr) {
          *       we cant perform this offset check here
          *       in that case. */
         if (!relative_offsets &&
-            hdr.Offset < rktp->rktp_offsets.fetch_pos.offset &&
-            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk))
+            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk) &&
+            hdr.Offset < msetr->msetr_position->offset)
                 return RD_KAFKA_RESP_ERR_NO_ERROR; /* Continue with next msg */
 
         /* Handle compressed MessageSet */
@@ -818,8 +829,8 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
          * that supports leader epoch to one that doesn't.
          * Share consumers may receive re-delivered records at earlier offsets
          * after RELEASE, so skip this check for them. */
-        if (hdr.Offset < rktp->rktp_offsets.fetch_pos.offset &&
-            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
+        if (!RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk) &&
+            hdr.Offset < msetr->msetr_position->offset) {
                 rd_rkb_dbg(
                     msetr->msetr_rkb, MSG, "MSG",
                     "%s [%" PRId32
@@ -827,7 +838,7 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
                     "Skip %s < fetch %s",
                     rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
                     rd_kafka_fetch_pos2str(msetr_pos),
-                    rd_kafka_fetch_pos2str(rktp->rktp_offsets.fetch_pos));
+                    rd_kafka_fetch_pos2str(*msetr->msetr_position));
                 rd_kafka_buf_skip_to(rkbuf, message_end);
                 return RD_KAFKA_RESP_ERR_NO_ERROR; /* Continue with next msg */
         }
@@ -981,6 +992,12 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
         rd_kafka_buf_read_kbytes_varint(rkbuf, &hdr.Key);
         rd_kafka_buf_read_kbytes_varint(rkbuf, &hdr.Value);
 
+        if (msetr->msetr_rkb->rkb_rk->rk_conf.runtime_connect_cb) {
+                rd_slice_t saved_reader=rkbuf->rkbuf_reader; int64_t count;
+                rd_kafka_buf_read_varint(rkbuf, &count);
+                if (count < 0 || count > 128) rd_kafka_buf_parse_fail(rkbuf, "%s", "Runtime record header limit exceeded");
+                rkbuf->rkbuf_reader=saved_reader;
+        }
         /* We parse the Headers later, just store the size (possibly truncated)
          * and pointer to the headers. */
         hdr.Headers.len =
@@ -1275,8 +1292,8 @@ rd_kafka_msgset_reader_v2(rd_kafka_msgset_reader_t *msetr) {
         /* If entire MessageSet contains old outdated offsets, skip it.
          * Share consumers may receive re-delivered records at earlier offsets
          * after RELEASE, so skip this check for them. */
-        if (LastOffset < rktp->rktp_offsets.fetch_pos.offset &&
-            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
+        if (!RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk) &&
+            LastOffset < msetr->msetr_position->offset) {
                 rd_kafka_buf_skip(rkbuf, payload_size);
                 goto done;
         }
@@ -1389,7 +1406,7 @@ rd_kafka_msgset_reader_peek_msg_version(rd_kafka_msgset_reader_t *msetr,
 
                 if (!RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
                         if (Offset >=
-                            msetr->msetr_rktp->rktp_offsets.fetch_pos.offset) {
+                            msetr->msetr_position->offset) {
                                 rd_kafka_consumer_err(
                                     &msetr->msetr_rkq, msetr->msetr_broker_id,
                                     RD_KAFKA_RESP_ERR__NOT_IMPLEMENTED,
@@ -1547,7 +1564,7 @@ static void rd_kafka_msgset_reader_postproc(rd_kafka_msgset_reader_t *msetr,
                          * fetch offset. */
                         rd_kafka_q_fix_offsets(
                             &msetr->msetr_rkq,
-                            msetr->msetr_rktp->rktp_offsets.fetch_pos.offset,
+                            msetr->msetr_position->offset,
                             msetr->msetr_outer.offset - *last_offsetp);
                 }
         }
@@ -1619,11 +1636,11 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                                     &msetr->msetr_rkq, msetr->msetr_broker_id,
                                     RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
                                     msetr->msetr_tver->version, NULL, rktp,
-                                    rktp->rktp_offsets.fetch_pos.offset,
+                                    msetr->msetr_position->offset,
                                     "Message at offset %" PRId64
                                     " might be too large to fetch, try "
                                     "increasing receive.message.max.bytes",
-                                    rktp->rktp_offsets.fetch_pos.offset);
+                                    msetr->msetr_position->offset);
                         } else {
                                 /* Share consumer: fetch_pos.offset is not
                                  * meaningful, and the temp_fetchq
@@ -1694,28 +1711,37 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                         : "uncompressed");
         }
 
-        /* Concat all messages&errors onto the parent's queue
-         * (the partition's fetch queue) */
-        if (rd_kafka_q_concat(msetr->msetr_par_rkq, &msetr->msetr_rkq) != -1) {
+        /* Inner readers still concatenate into their parent's temporary
+         * queue. Only the outer reader publishes to the partition, through
+         * the final Fetch check. */
+        rd_bool_t publish = msetr->msetr_par_rkq == rktp->rktp_fetchq;
+        if (publish ||
+            rd_kafka_q_concat(msetr->msetr_par_rkq, &msetr->msetr_rkq) != -1) {
                 /* Update partition's fetch offset based on
                  * last message's offest. */
                 if (likely(last_offset != -1) &&
                     !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk))
-                        rktp->rktp_offsets.fetch_pos.offset = last_offset + 1;
+                        msetr->msetr_position->offset = last_offset + 1;
         }
 
         /* Adjust next fetch offset if outlier code has indicated
          * an even later next offset. */
         if (!RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
                 if (msetr->msetr_next_offset >
-                    rktp->rktp_offsets.fetch_pos.offset)
-                        rktp->rktp_offsets.fetch_pos.offset =
+                    msetr->msetr_position->offset)
+                        msetr->msetr_position->offset =
                             msetr->msetr_next_offset;
 
-                rktp->rktp_offsets.fetch_pos.leader_epoch =
+                msetr->msetr_position->leader_epoch =
                     msetr->msetr_leader_epoch;
         }
 
+        if (publish)
+                rd_kafka_toppar_fetch_publish(msetr->msetr_tver,
+                                               msetr->msetr_rkb,
+                                               msetr->msetr_request,
+                                               &msetr->msetr_rkq,
+                                               msetr->msetr_position);
         rd_kafka_q_destroy_owner(&msetr->msetr_rkq);
 
         /* Skip remaining part of slice so caller can continue
@@ -1743,8 +1769,16 @@ rd_kafka_msgset_parse(rd_kafka_buf_t *rkbuf,
         rd_kafka_msgset_reader_t msetr;
         rd_kafka_resp_err_t err;
 
+        rd_kafka_fetch_pos_t staged;
+
+        /* Decode against a staged copy of the cursor: only the final
+         * publication of a current reply installs it. */
+        rd_kafka_toppar_lock(rktp);
+        staged = rktp->rktp_offsets.fetch_pos;
+        rd_kafka_toppar_unlock(rktp);
         rd_kafka_msgset_reader_init(&msetr, rkbuf, rktp, tver, aborted_txns,
-                                    rktp->rktp_fetchq);
+                                    rktp->rktp_fetchq, &staged);
+        msetr.msetr_request = request;
 
         /* Parse and handle the message set */
         err = rd_kafka_msgset_reader_run(&msetr);
@@ -1778,7 +1812,7 @@ rd_kafka_share_msgset_parse(rd_kafka_buf_t *rkbuf,
         rd_kafka_resp_err_t err;
 
         rd_kafka_msgset_reader_init(&msetr, rkbuf, rktp, tver, aborted_txns,
-                                    response_message_q);
+                                    response_message_q, NULL);
 
         /* Parse and handle the message set */
         err = rd_kafka_msgset_reader_run(&msetr);
@@ -1818,7 +1852,7 @@ static int rd_kafka_aborted_txn_cmp_by_pid(const void *_a, const void *_b) {
  */
 static void rd_kafka_aborted_txn_node_destroy(void *_node_ptr) {
         rd_kafka_aborted_txn_start_offsets_t *node_ptr = _node_ptr;
-        rd_list_destroy(&node_ptr->offsets);
+        rd_free(node_ptr->offsets);
         rd_free(node_ptr);
 }
 
@@ -1889,11 +1923,10 @@ rd_kafka_aborted_txns_next_offset(rd_kafka_aborted_txns_t *aborted_txns,
         if (node_ptr == NULL)
                 return -1;
 
-        if (unlikely(node_ptr->offsets_idx >= rd_list_cnt(&node_ptr->offsets)))
+        if (unlikely(node_ptr->offsets_idx >= node_ptr->offsets_cnt))
                 return -1;
 
-        abort_start_offset = *(
-            (int64_t *)rd_list_elem(&node_ptr->offsets, node_ptr->offsets_idx));
+        abort_start_offset = node_ptr->offsets[node_ptr->offsets_idx];
 
         if (unlikely(abort_start_offset > max_offset))
                 return -1;
@@ -1948,24 +1981,38 @@ rd_kafka_aborted_txns_get_offset(const rd_kafka_aborted_txns_t *aborted_txns,
 void rd_kafka_aborted_txns_add(rd_kafka_aborted_txns_t *aborted_txns,
                                int64_t pid,
                                int64_t first_offset) {
-        int64_t *v;
         rd_kafka_aborted_txn_start_offsets_t *node_ptr =
             rd_kafka_aborted_txns_offsets_for_pid(aborted_txns, pid);
 
         if (!node_ptr) {
-                node_ptr              = rd_malloc(sizeof(*node_ptr));
-                node_ptr->pid         = pid;
-                node_ptr->offsets_idx = 0;
-                rd_list_init(&node_ptr->offsets, 0, NULL);
-                /* Each PID list has no more than AbortedTxnCnt elements */
-                rd_list_prealloc_elems(&node_ptr->offsets, sizeof(int64_t),
-                                       aborted_txns->cnt, 0);
+                node_ptr               = rd_malloc(sizeof(*node_ptr));
+                node_ptr->pid          = pid;
+                node_ptr->offsets_idx  = 0;
+                node_ptr->offsets_cnt  = 0;
+                node_ptr->offsets_size = 0;
+                node_ptr->offsets      = NULL;
                 RD_AVL_INSERT(&aborted_txns->avl, node_ptr, avl_node);
                 rd_list_add(&aborted_txns->list, node_ptr);
         }
 
-        v  = rd_list_add(&node_ptr->offsets, NULL);
-        *v = first_offset;
+        if (node_ptr->offsets_cnt == node_ptr->offsets_size) {
+                /* Grow with the entries added: each PID holds less than
+                 * twice its own entries. No PID has more entries than the
+                 * response's AbortedTxnCnt, which rd_kafka_buf_read_arraycnt()
+                 * bounds by RD_KAFKAP_ABORTED_TRANSACTIONS_MAX. */
+                size_t size = node_ptr->offsets_size > 0
+                                  ? (size_t)node_ptr->offsets_size * 2
+                                  : 1;
+                rd_assert(node_ptr->offsets_cnt < aborted_txns->cnt);
+                if (size > (size_t)aborted_txns->cnt)
+                        size = (size_t)aborted_txns->cnt;
+                rd_assert(size <= SIZE_MAX / sizeof(*node_ptr->offsets));
+                node_ptr->offsets      = rd_realloc(node_ptr->offsets,
+                                                    size * sizeof(*node_ptr->offsets));
+                node_ptr->offsets_size = (int)size;
+        }
+
+        node_ptr->offsets[node_ptr->offsets_cnt++] = first_offset;
 }
 
 
@@ -1978,10 +2025,25 @@ void rd_kafka_aborted_txns_sort(rd_kafka_aborted_txns_t *aborted_txns) {
         for (k = 0; k < rd_list_cnt(&aborted_txns->list); k++) {
                 rd_kafka_aborted_txn_start_offsets_t *el =
                     rd_list_elem(&aborted_txns->list, k);
-                rd_list_sort(&el->offsets, rd_kafka_offset_cmp);
+                qsort(el->offsets, (size_t)el->offsets_cnt,
+                      sizeof(*el->offsets), rd_kafka_offset_cmp);
         }
 }
 
+
+/* Exercise the same array-count decoder used by Fetch before table creation. */
+static rd_kafka_resp_err_t unittest_aborted_count_decode(int32_t count) {
+        uint32_t encoded = htobe32((uint32_t)count);
+        rd_kafka_buf_t *rkbuf = rd_kafka_buf_new_shadow(&encoded, sizeof(encoded), NULL);
+        int32_t decoded;
+        int log_decode_errors = 0;
+        rd_kafka_resp_err_t error;
+        rd_kafka_buf_read_arraycnt(rkbuf, &decoded, RD_KAFKAP_ABORTED_TRANSACTIONS_MAX);
+err_parse:
+        error = rkbuf->rkbuf_err;
+        rd_kafka_buf_destroy(rkbuf);
+        return error;
+}
 
 /**
  * @brief Unit tests for all functions that operate on
@@ -1991,6 +2053,8 @@ int unittest_aborted_txns(void) {
         rd_kafka_aborted_txns_t *aborted_txns = NULL;
         int64_t start_offset;
 
+        RD_UT_ASSERT(unittest_aborted_count_decode(RD_KAFKAP_ABORTED_TRANSACTIONS_MAX) == RD_KAFKA_RESP_ERR_NO_ERROR, "existing array bound accepts its maximum");
+        RD_UT_ASSERT(unittest_aborted_count_decode(RD_KAFKAP_ABORTED_TRANSACTIONS_MAX + 1) == RD_KAFKA_RESP_ERR__BAD_MSG, "Fetch array decoder refuses excess before table creation");
         aborted_txns = rd_kafka_aborted_txns_new(7);
         rd_kafka_aborted_txns_add(aborted_txns, 1, 42);
         rd_kafka_aborted_txns_add(aborted_txns, 1, 44);
@@ -2098,6 +2162,44 @@ int unittest_aborted_txns(void) {
                      start_offset);
 
         rd_kafka_aborted_txns_destroy(aborted_txns);
+
+        /* One aborted transaction for each of many distinct PIDs: the
+         * per-PID storage grows with the entries added, not with the
+         * response's entry count for every PID. */
+        {
+                const int32_t cnt = 1000;
+                int32_t pid;
+                size_t capacity = 0;
+                rd_kafka_aborted_txn_start_offsets_t *node;
+                int k;
+
+                aborted_txns = rd_kafka_aborted_txns_new(cnt);
+                for (pid = 0; pid < cnt; pid++)
+                        rd_kafka_aborted_txns_add(aborted_txns, pid, pid * 10);
+                rd_kafka_aborted_txns_sort(aborted_txns);
+
+                RD_LIST_FOREACH(node, &aborted_txns->list, k)
+                capacity += (size_t)node->offsets_size;
+                RD_UT_ASSERT(capacity <= 2 * (size_t)cnt,
+                             "%" PRId32 " entries of distinct PIDs hold %" PRIusz
+                             " offset slots, expected at most %" PRId32,
+                             cnt, capacity, 2 * cnt);
+
+                for (pid = 0; pid < cnt; pid++) {
+                        start_offset = rd_kafka_aborted_txns_pop_offset(
+                            aborted_txns, pid, INT64_MAX);
+                        RD_UT_ASSERT(start_offset == pid * 10,
+                                     "PID %" PRId32 " start offset %" PRId64
+                                     ", expected %" PRId32,
+                                     pid, start_offset, pid * 10);
+                        start_offset = rd_kafka_aborted_txns_get_offset(
+                            aborted_txns, pid);
+                        RD_UT_ASSERT(start_offset == -1,
+                                     "PID %" PRId32 " has a second offset %" PRId64,
+                                     pid, start_offset);
+                }
+                rd_kafka_aborted_txns_destroy(aborted_txns);
+        }
 
         RD_UT_PASS();
 }

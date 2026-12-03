@@ -187,7 +187,15 @@ static void rd_kafka_fetch_reply_handle_partition_error(
     rd_kafka_toppar_t *rktp,
     const struct rd_kafka_toppar_ver *tver,
     rd_kafka_resp_err_t err,
-    int64_t HighwaterMarkOffset) {
+    int64_t HighwaterMarkOffset,
+    rd_kafka_buf_t *request,
+    rd_kafka_reply_target_t reply_target) {
+        rd_kafka_q_t batch;
+        rd_kafka_q_t *replyq = &batch;
+        rd_bool_t current    = rd_true;
+
+        /* Notices are staged and published through the final Fetch check. */
+        rd_kafka_q_init(&batch, rkb->rkb_rk);
 
         rd_rkb_dbg(rkb, FETCH, "FETCHERR",
                    "%.*s [%" PRId32 "]: Fetch failed at %s: %s",
@@ -283,14 +291,32 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                         break;
                 }
 
-                /* Application error */
+                /* Application error: definitive for the position this
+                 * request fetched only while it is still current. The
+                 * check, the cursor invalidation and the reset handoff
+                 * share the partition lock. */
+                rd_kafka_toppar_lock(rktp);
+                if (!rd_kafka_toppar_fetch_current(rktp, tver, rkb, request)) {
+                        rd_kafka_toppar_unlock(rktp);
+                        rd_rkb_dbg(rkb, FETCH, "FETCHERR",
+                                   "%.*s [%" PRId32
+                                   "]: ignoring out of range for a "
+                                   "replaced position (v%" PRId32 ")",
+                                   RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                                   rktp->rktp_partition, tver->version);
+                        current = rd_false;
+                        break;
+                }
                 err_pos = rktp->rktp_offsets.fetch_pos;
                 rktp->rktp_offsets.fetch_pos.offset = RD_KAFKA_OFFSET_INVALID;
                 rktp->rktp_offsets.fetch_pos.leader_epoch = -1;
-                rd_kafka_offset_reset(rktp, rd_kafka_broker_id(rkb), err_pos,
-                                      err,
-                                      "fetch failed due to requested offset "
-                                      "not available on the broker");
+                rd_kafka_offset_reset_fetch(rktp, rd_kafka_broker_id(rkb),
+                                            err_pos, err, tver->version,
+                                            request,
+                                            "fetch failed due to requested "
+                                            "offset not available on the "
+                                            "broker");
+                rd_kafka_toppar_unlock(rktp);
         } break;
 
         case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
@@ -298,12 +324,19 @@ static void rd_kafka_fetch_reply_handle_partition_error(
                  * topic mark it as errored to deny
                  * further Fetch requests. */
                 if (rktp->rktp_last_error != err) {
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                        rd_kafka_broker_reply_t *reply = rd_kafka_broker_reply_new(
+                    rkb, request, err, reply_target,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_rkt->rkt_topic->str : NULL,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? RD_KAFKAP_STR_LEN(rktp->rktp_rkt->rkt_topic) : 0,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_partition : RD_KAFKA_PARTITION_UA,
+                    0, NULL, 0);
+                        rd_kafka_consumer_err_with_reply(
+                            replyq, rd_kafka_broker_id(rkb), err,
                             tver->version, NULL, rktp,
-                            rktp->rktp_offsets.fetch_pos.offset,
+                            rktp->rktp_offsets.fetch_pos.offset, reply,
                             "Fetch from broker %" PRId32 " failed: %s",
                             rd_kafka_broker_id(rkb), rd_kafka_err2str(err));
+                        rd_free(reply);
                         rktp->rktp_last_error = err;
                 }
                 break;
@@ -313,7 +346,7 @@ static void rd_kafka_fetch_reply_handle_partition_error(
         case RD_KAFKA_RESP_ERR__PARTITION_EOF:
                 if (rkb->rkb_rk->rk_conf.enable_partition_eof)
                         rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                            replyq, rd_kafka_broker_id(rkb), err,
                             tver->version, NULL, rktp,
                             rktp->rktp_offsets.fetch_pos.offset,
                             "Fetch from broker %" PRId32
@@ -328,19 +361,33 @@ static void rd_kafka_fetch_reply_handle_partition_error(
         case RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE:
         default: /* and all other errors */
                 rd_dassert(tver->version > 0);
-                rd_kafka_consumer_err(
-                    rktp->rktp_fetchq, rd_kafka_broker_id(rkb), err,
+                {
+                rd_kafka_broker_reply_t *reply = rd_kafka_broker_reply_new(
+                    rkb, request, err, reply_target,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_rkt->rkt_topic->str : NULL,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? RD_KAFKAP_STR_LEN(rktp->rktp_rkt->rkt_topic) : 0,
+                    reply_target == RD_KAFKA_REPLY_PARTITION ? rktp->rktp_partition : RD_KAFKA_PARTITION_UA,
+                    0, NULL, 0);
+                rd_kafka_consumer_err_with_reply(
+                    replyq, rd_kafka_broker_id(rkb), err,
                     tver->version, NULL, rktp,
-                    rktp->rktp_offsets.fetch_pos.offset,
+                    rktp->rktp_offsets.fetch_pos.offset, reply,
                     "Fetch from broker %" PRId32 " failed at %s: %s",
                     rd_kafka_broker_id(rkb),
                     rd_kafka_fetch_pos2str(rktp->rktp_offsets.fetch_pos),
                     rd_kafka_err2str(err));
+                rd_free(reply);
+                }
                 break;
         }
 
-        /* Back off the next fetch for this partition */
-        rd_kafka_toppar_fetch_backoff(rkb, rktp, err);
+        rd_kafka_toppar_fetch_publish(tver, rkb, request, &batch, NULL);
+        rd_kafka_q_destroy_owner(&batch);
+
+        /* Back off the next fetch for this partition, unless the error
+         * belonged to a replaced position. */
+        if (current)
+                rd_kafka_toppar_fetch_backoff(rkb, rktp, err);
 }
 
 static void rd_kafkap_Fetch_reply_tags_set_topic_cnt(
@@ -635,6 +682,34 @@ static rd_kafka_resp_err_t rd_kafka_fetch_reply_handle_partition(
         rktp->rktp_ls_offset = end_offset;
         rd_kafka_toppar_unlock(rktp);
 
+        /* Check if this Fetch is for an outdated fetch version, a request
+         * the partition's route no longer selects, a partition that moved
+         * to another broker or whose stop is pending, or whether the
+         * original rktp was removed and a new one created (due to
+         * partition count decreasing and then increasing again, which can
+         * happen in desynchronized clusters): if so ignore it. Nothing in
+         * the reply can then act on the partition's current position. */
+        tver_skel.rktp = rktp;
+        tver           = rd_list_find(request->rkbuf_rktp_vers, &tver_skel,
+                                      rd_kafka_toppar_ver_cmp);
+        rd_kafka_assert(NULL, tver);
+        rd_kafka_toppar_lock(rktp);
+        fetch_version = rktp->rktp_op_version;
+        if (!rd_kafka_toppar_fetch_current(rktp, tver, rkb, request)) {
+                rd_kafka_toppar_unlock(rktp);
+                rd_rkb_dbg(rkb, MSG, "DROP",
+                           "%s [%" PRId32
+                           "]: dropping outdated fetch response "
+                           "(v%d, current v%d, or replaced request, "
+                           "moved partition or old rktp)",
+                           rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
+                           tver->version, fetch_version);
+                rd_atomic64_add(&rktp->rktp_c.rx_ver_drops, 1);
+                rd_kafka_buf_skip(rkbuf, hdr.MessageSetSize);
+                goto done;
+        }
+        rd_kafka_toppar_unlock(rktp);
+
         if (hdr.PreferredReadReplica != -1) {
 
                 rd_kafka_fetch_preferred_replica_handle(
@@ -653,45 +728,6 @@ static rd_kafka_resp_err_t rd_kafka_fetch_reply_handle_partition(
                 goto done;
         }
 
-        rd_kafka_toppar_lock(rktp);
-
-        /* Make sure toppar hasn't moved to another broker
-         * during the lifetime of the request. */
-        if (unlikely(rktp->rktp_broker != rkb)) {
-                rd_kafka_toppar_unlock(rktp);
-                rd_rkb_dbg(rkb, MSG, "FETCH",
-                           "%.*s [%" PRId32
-                           "]: partition broker has changed: "
-                           "discarding fetch response",
-                           RD_KAFKAP_STR_PR(topic), hdr.Partition);
-                rd_kafka_buf_skip(rkbuf, hdr.MessageSetSize);
-                goto done;
-        }
-
-        fetch_version = rktp->rktp_fetch_version;
-        rd_kafka_toppar_unlock(rktp);
-
-        /* Check if this Fetch is for an outdated fetch version,
-         * or the original rktp was removed and a new one
-         * created (due to partition count decreasing and
-         * then increasing again, which can happen in
-         * desynchronized clusters): if so ignore it. */
-        tver_skel.rktp = rktp;
-        tver           = rd_list_find(request->rkbuf_rktp_vers, &tver_skel,
-                                      rd_kafka_toppar_ver_cmp);
-        rd_kafka_assert(NULL, tver);
-        if (tver->rktp != rktp || tver->version < fetch_version) {
-                rd_rkb_dbg(rkb, MSG, "DROP",
-                           "%s [%" PRId32
-                           "]: dropping outdated fetch response "
-                           "(v%d < %d or old rktp)",
-                           rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
-                           tver->version, fetch_version);
-                rd_atomic64_add(&rktp->rktp_c.rx_ver_drops, 1);
-                rd_kafka_buf_skip(rkbuf, hdr.MessageSetSize);
-                goto done;
-        }
-
         rd_rkb_dbg(rkb, MSG, "FETCH",
                    "Topic %.*s [%" PRId32 "] MessageSet size %" PRId32
                    ", error \"%s\", MaxOffset %" PRId64 ", LSO %" PRId64
@@ -702,7 +738,7 @@ static rd_kafka_resp_err_t rd_kafka_fetch_reply_handle_partition(
 
         /* If this is the last message of the queue,
          * signal EOF back to the application. */
-        if (end_offset == rktp->rktp_offsets.fetch_pos.offset &&
+        if (!hdr.ErrorCode && end_offset == rktp->rktp_offsets.fetch_pos.offset &&
             rktp->rktp_offsets.eof_offset != end_offset) {
                 hdr.ErrorCode = RD_KAFKA_RESP_ERR__PARTITION_EOF;
                 rktp->rktp_offsets.eof_offset = end_offset;
@@ -711,7 +747,8 @@ static rd_kafka_resp_err_t rd_kafka_fetch_reply_handle_partition(
         if (unlikely(hdr.ErrorCode != RD_KAFKA_RESP_ERR_NO_ERROR)) {
                 /* Handle partition-level errors. */
                 rd_kafka_fetch_reply_handle_partition_error(
-                    rkb, rktp, tver, hdr.ErrorCode, hdr.HighwaterMarkOffset);
+                    rkb, rktp, tver, hdr.ErrorCode, hdr.HighwaterMarkOffset,
+                    request, ErrorCode ? RD_KAFKA_REPLY_REQUEST : RD_KAFKA_REPLY_PARTITION);
 
                 rd_kafka_buf_skip(rkbuf, hdr.MessageSetSize);
                 goto done;
@@ -3554,6 +3591,11 @@ int rd_kafka_broker_fetch_toppars(rd_kafka_broker_t *rkb, rd_ts_t now) {
                 tver->rktp    = rd_kafka_toppar_keep(rktp);
                 tver->version = rktp->rktp_fetch_version;
 
+                /* This request replaces any earlier one on the route. */
+                rd_kafka_toppar_lock(rktp);
+                rktp->rktp_fetch_request = rkbuf;
+                rd_kafka_toppar_unlock(rktp);
+
                 cnt++;
         } while ((rktp = CIRCLEQ_LOOP_NEXT(&rkb->rkb_active_toppars, rktp,
                                            rktp_activelink)) !=
@@ -3711,6 +3753,16 @@ rd_ts_t rd_kafka_toppar_fetch_decide(rd_kafka_toppar_t *rktp,
                 goto done;
         }
 
+        /* A definitive Fetch reset of the applied position is pending on
+         * the main thread: another Fetch at this version cannot displace
+         * it. A newer applied position proceeds. */
+        if (rktp->rktp_fetch_reset_version &&
+            rktp->rktp_fetch_reset_version == rktp->rktp_op_version) {
+                reason       = "offset reset pending";
+                should_fetch = 0;
+                goto done;
+        }
+
         /* Update broker thread's fetch op version */
         version = rktp->rktp_op_version;
         if (rd_kafka_toppar_fetch_decide_start_from_next_fetch_start(rktp)) {
@@ -3744,8 +3796,9 @@ rd_ts_t rd_kafka_toppar_fetch_decide(rd_kafka_toppar_t *rktp,
                  * errors if encountered. */
                 rktp->rktp_last_error = RD_KAFKA_RESP_ERR_NO_ERROR;
 
-                rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
-                                                version);
+                if (!rkb->rkb_rk->rk_consumer.recordq)
+                        rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
+                                                        version);
         }
 
 

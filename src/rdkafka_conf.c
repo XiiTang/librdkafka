@@ -510,6 +510,14 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      "no subscription or no assignment) then only the broker list will "
      "be refreshed every interval but no more often than every 10s.",
      -1, 3600 * 1000, 5 * 60 * 1000},
+    {_RK_GLOBAL, "metadata.cache.interest", _RK_C_BOOL,
+     _RK(metadata_cache_interest),
+     "Cache only the topics the client has an interest in: a topic handle, "
+     "the consumer group subscription (literal names, or regex matches "
+     "listed in the latest accepted full Metadata reply) or an in-progress "
+     "partition leader lookup. An entry is removed when its last interest "
+     "ends.",
+     0, 1, 0},
     {_RK_GLOBAL, "metadata.max.age.ms", _RK_C_INT, _RK(metadata_max_age_ms),
      "Metadata cache max age. "
      "Defaults to topic.metadata.refresh.interval.ms * 3",
@@ -543,6 +551,27 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      "The maximum propagation time is calculated from the time the "
      "topic is first referenced in the client, e.g., on produce().",
      0, 60 * 60 * 1000, 30 * 1000},
+    {_RK_GLOBAL, "broker.population.max", _RK_C_INT,
+     _RK(broker_population_max),
+     "Maximum number of broker handles the client holds at once: "
+     "bootstrap and learned brokers, brokers that are being decommissioned "
+     "or replaced until their handles are destroyed, and the logical group "
+     "and transaction coordinators, whose places are kept from client "
+     "creation. Adding a bootstrap or learned broker past it is refused and "
+     "raises the fatal error `ERR__BROKER_POPULATION`. "
+     "0 means no limit.",
+     0, INT_MAX, 0},
+    {_RK_GLOBAL, "partition.population.max", _RK_C_INT,
+     _RK(partition_population_max),
+     "Maximum number of partition handles of all topics the client holds "
+     "at once: each topic's unassigned-partition handle, desired partitions "
+     "not yet known and partitions that left the metadata count until "
+     "their handles are destroyed. "
+     "Creating a topic, a desired partition or an assignment, or a metadata "
+     "update adding partitions, past it is refused and "
+     "raises the fatal error `ERR__PARTITION_POPULATION`. "
+     "0 means no limit.",
+     0, INT_MAX, 0},
     {_RK_GLOBAL, "topic.blacklist", _RK_C_PATLIST, _RK(topic_blacklist),
      "Topic blacklist, a comma-separated list of regular expressions "
      "for matching topic names that should be ignored in "
@@ -721,6 +750,9 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
     {_RK_GLOBAL, "background_event_cb", _RK_C_PTR, _RK(background_event_cb),
      "Background queue event callback "
      "(set with rd_kafka_conf_set_background_event_cb())"},
+    {_RK_GLOBAL, "runtime_sasl_admit_cb", _RK_C_PTR, _RK(runtime_sasl_admit_cb), "Caller admission before every SASL exchange"},
+    {_RK_GLOBAL, "runtime_sasl_cb", _RK_C_PTR, _RK(runtime_sasl_cb), "Caller-owned SASL exchange"},
+    {_RK_GLOBAL, "runtime_connect_cb", _RK_C_PTR, _RK(runtime_connect_cb), "Caller transport connection hook with stable broker instance identity"},
     {_RK_GLOBAL, "socket_cb", _RK_C_PTR, _RK(socket_cb),
      "Socket creation callback to provide race-free CLOEXEC",
      .pdef =
@@ -1441,6 +1473,17 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      "The offset store is an in-memory store of the next offset to "
      "(auto-)commit for each partition.",
      0, 1, 1},
+    {_RK_GLOBAL | _RK_CONSUMER, "enable.consumer.record.queue",
+     _RK_C_BOOL, _RK(enable_consumer_record_queue),
+     "Route assigned consumer records to a separate queue. Poll the record "
+     "queue using the event API and continue polling the group queue.",
+     0, 1, 0},
+    {_RK_GLOBAL | _RK_CONSUMER, "consumer.partition.conditions",
+     _RK_C_BOOL, _RK(consumer_partition_conditions),
+     "Do not enqueue repeating partition notices for a missing or erroring "
+     "topic or for a start-offset lookup that will be retried. Read the "
+     "current conditions with rd_kafka_position_conditions() instead.",
+     0, 1, 0},
     {_RK_GLOBAL | _RK_CONSUMER | _RK_MED, "queued.min.messages", _RK_C_INT,
      _RK(queued_min_msgs),
      "Minimum number of messages per topic+partition "
@@ -5175,3 +5218,16 @@ int unittest_conf(void) {
 }
 
 /**@}*/
+
+void rd_kafka_conf_set_runtime_connect_cb(rd_kafka_conf_t *conf, int (*callback)(int,const char *,uint64_t,void *)) {
+    rd_kafka_anyconf_set_internal(_RK_GLOBAL, conf, "runtime_connect_cb", callback);
+}
+
+void rd_kafka_conf_set_runtime_sasl_cb(rd_kafka_conf_t *conf, rd_kafka_runtime_sasl_cb_t callback) {
+    rd_kafka_anyconf_set_internal(_RK_GLOBAL, conf, "runtime_sasl_cb", callback);
+}
+
+void rd_kafka_conf_set_runtime_sasl_admit_cb(rd_kafka_conf_t *conf,
+                                           int (*callback)(const char *, void *)) {
+    rd_kafka_anyconf_set_internal(_RK_GLOBAL, conf, "runtime_sasl_admit_cb", callback);
+}

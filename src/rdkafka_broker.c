@@ -547,6 +547,7 @@ void rd_kafka_broker_set_state(rd_kafka_broker_t *rkb, int state) {
  * @locality broker thread
  */
 static void rd_kafka_broker_set_error(rd_kafka_broker_t *rkb,
+                                      const rd_kafka_broker_reply_t *reply,
                                       int level,
                                       rd_kafka_resp_err_t err,
                                       const char *fmt,
@@ -682,7 +683,7 @@ static void rd_kafka_broker_set_error(rd_kafka_broker_t *rkb,
 
                 if (level <= LOG_ERR)
                         /* Send ERR op to application for processing. */
-                        rd_kafka_q_op_err(rkb->rkb_rk->rk_rep, err, "%s: %s",
+                        rd_kafka_q_op_err_with_reply(rkb->rkb_rk->rk_rep, err, reply, "%s: %s",
                                           rkb->rkb_name, errstr);
         }
 }
@@ -698,12 +699,11 @@ static void rd_kafka_broker_set_error(rd_kafka_broker_t *rkb,
  *
  * @locality broker thread
  */
-void rd_kafka_broker_fail(rd_kafka_broker_t *rkb,
+static void rd_kafka_broker_fail_v(rd_kafka_broker_t *rkb,
                           int level,
                           rd_kafka_resp_err_t err,
-                          const char *fmt,
-                          ...) {
-        va_list ap;
+                          const rd_kafka_broker_reply_t *reply,
+                          const char *fmt, va_list ap) {
         rd_kafka_bufq_t tmpq_waitresp, tmpq;
         int old_state;
         rd_kafka_toppar_t *rktp;
@@ -727,9 +727,7 @@ void rd_kafka_broker_fail(rd_kafka_broker_t *rkb,
 
         rkb->rkb_reauth_in_progress = rd_false;
 
-        va_start(ap, fmt);
-        rd_kafka_broker_set_error(rkb, level, err, fmt, ap);
-        va_end(ap);
+        rd_kafka_broker_set_error(rkb, reply, level, err, fmt, ap);
 
         rd_kafka_broker_lock(rkb);
 
@@ -855,6 +853,23 @@ void rd_kafka_broker_fail(rd_kafka_broker_t *rkb,
             old_state >= RD_KAFKA_BROKER_STATE_UP)
                 rd_kafka_metadata_refresh_known_topics(
                     rkb->rkb_rk, NULL, rd_true /*force*/, "broker down");
+}
+
+void rd_kafka_broker_fail(rd_kafka_broker_t *rkb, int level,
+                          rd_kafka_resp_err_t err, const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        rd_kafka_broker_fail_v(rkb, level, err, NULL, fmt, ap);
+        va_end(ap);
+}
+void rd_kafka_broker_fail_with_reply(rd_kafka_broker_t *rkb, int level,
+                          rd_kafka_resp_err_t err,
+                          const rd_kafka_broker_reply_t *reply,
+                          const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        rd_kafka_broker_fail_v(rkb, level, err, reply, fmt, ap);
+        va_end(ap);
 }
 
 
@@ -2473,6 +2488,7 @@ static void rd_kafka_broker_handle_SaslHandshake(rd_kafka_t *rk,
         const int log_decode_errors = LOG_ERR;
         int32_t MechCnt;
         int16_t ErrorCode;
+        rd_kafka_broker_reply_t *reply = NULL;
         int i       = 0;
         char *mechs = "(n/a)";
         size_t msz, mof = 0;
@@ -2510,6 +2526,10 @@ static void rd_kafka_broker_handle_SaslHandshake(rd_kafka_t *rk,
                    "SASLMECHS", "Broker supported SASL mechanisms: %s", mechs);
 
         if (ErrorCode) {
+                reply = rd_kafka_broker_reply_new(
+                    rkb, request, ErrorCode, RD_KAFKA_REPLY_AUTHENTICATION,
+                    rk->rk_conf.sasl.mechanisms, strlen(rk->rk_conf.sasl.mechanisms),
+                    RD_KAFKA_PARTITION_UA, 0, NULL, 0);
                 err = ErrorCode;
                 goto err;
         }
@@ -2521,11 +2541,12 @@ static void rd_kafka_broker_handle_SaslHandshake(rd_kafka_t *rk,
 err_parse:
         err = rkbuf->rkbuf_err;
 err:
-        rd_kafka_broker_fail(rkb, LOG_ERR, RD_KAFKA_RESP_ERR__AUTHENTICATION,
+        rd_kafka_broker_fail_with_reply(rkb, LOG_ERR, RD_KAFKA_RESP_ERR__AUTHENTICATION, reply,
                              "SASL %s mechanism handshake failed: %s: "
                              "broker's supported mechanisms: %s",
                              rkb->rkb_rk->rk_conf.sasl.mechanisms,
                              rd_kafka_err2str(err), mechs);
+        rd_free(reply);
 }
 
 
@@ -5211,6 +5232,9 @@ static int rd_kafka_broker_thread_main(void *arg) {
  * Final destructor. Refcnt must be 0.
  */
 void rd_kafka_broker_destroy_final(rd_kafka_broker_t *rkb) {
+        rd_kafka_t *rk = rkb->rkb_rk;
+        rd_bool_t counted = rkb->rkb_source == RD_KAFKA_CONFIGURED ||
+                            rkb->rkb_source == RD_KAFKA_LEARNED;
 
         rd_assert(thrd_is_current(rkb->rkb_thread));
         rd_assert(TAILQ_EMPTY(&rkb->rkb_monitors));
@@ -5303,6 +5327,8 @@ void rd_kafka_broker_destroy_final(rd_kafka_broker_t *rkb) {
         rd_refcnt_destroy(&rkb->rkb_refcnt);
 
         rd_free(rkb);
+        if (counted)
+                rd_atomic32_sub(&rk->rk_broker_population, 1);
 }
 
 
@@ -5323,10 +5349,47 @@ rd_kafka_broker_t *rd_kafka_broker_internal(rd_kafka_t *rk) {
 
 
 /**
+ * @brief Admits one more configured or learned broker handle under
+ *        broker.population.max, raising the fatal error
+ *        RD_KAFKA_RESP_ERR__BROKER_POPULATION when it is reached.
+ *
+ * Every configured or learned handle counts until final destruction, so a
+ * decommissioned broker still counts while its replacement is added.
+ * The logical coordinators this client creates (the group coordinator of a
+ * consumer with a group.id, the transaction coordinator of a transactional
+ * producer) count from client creation and are never refused.
+ *
+ * @locks rd_kafka_wrlock(rk) MUST be held.
+ */
+static rd_bool_t rd_kafka_broker_population_admit(rd_kafka_t *rk,
+                                                  const char *name,
+                                                  uint16_t port) {
+        int cnt = rd_atomic32_get(&rk->rk_broker_population);
+
+        if (rk->rk_conf.broker_population_max == 0 ||
+            cnt < rk->rk_conf.broker_population_max) {
+                rd_atomic32_add(&rk->rk_broker_population, 1);
+                return rd_true;
+        }
+
+        rd_kafka_set_fatal_error0(rk, RD_DONT_LOCK,
+                                  RD_KAFKA_RESP_ERR__BROKER_POPULATION,
+                                  "Adding broker %s:%" PRIu16
+                                  " exceeds broker.population.max %d",
+                                  name, port,
+                                  rk->rk_conf.broker_population_max);
+        return rd_false;
+}
+
+
+/**
  * Adds a broker with refcount set to 1.
  * If 'source' is RD_KAFKA_INTERNAL an internal broker is added
  * that does not actually represent or connect to a real broker, it is used
  * for serving unassigned toppar's op queues.
+ *
+ * @returns NULL if the broker thread cannot be created or a configured or
+ *          learned broker is refused by broker.population.max.
  *
  * Locks: rd_kafka_wrlock(rk) must be held
  */
@@ -5342,7 +5405,12 @@ rd_kafka_broker_t *rd_kafka_broker_add(rd_kafka_t *rk,
         sigset_t newset, oldset;
 #endif
 
+        if ((source == RD_KAFKA_CONFIGURED || source == RD_KAFKA_LEARNED) &&
+            !rd_kafka_broker_population_admit(rk, name, port))
+                return NULL;
+
         rkb = rd_calloc(1, sizeof(*rkb));
+        rkb->rkb_runtime_id = ++rk->rk_runtime_broker_serial;
 
         if (source != RD_KAFKA_LOGICAL) {
                 rd_kafka_mk_nodename(rkb->rkb_nodename,
@@ -5530,6 +5598,8 @@ rd_kafka_broker_t *rd_kafka_broker_add(rd_kafka_t *rk,
                 rd_kafka_op_err(rk, RD_KAFKA_RESP_ERR__CRIT_SYS_RESOURCE,
                                 "Unable to create broker thread");
 
+                if (source == RD_KAFKA_CONFIGURED || source == RD_KAFKA_LEARNED)
+                        rd_atomic32_sub(&rk->rk_broker_population, 1);
                 rd_free(rkb);
 
 #ifndef _WIN32

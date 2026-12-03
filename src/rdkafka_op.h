@@ -322,6 +322,7 @@ struct rd_kafka_op_s {
         int32_t rko_version;
         rd_kafka_resp_err_t rko_err;
         rd_kafka_error_t *rko_error;
+        rd_kafka_broker_reply_t *rko_broker_reply;
         int32_t rko_len;          /* Depends on type, typically the
                                    * message length. */
         rd_kafka_prio_t rko_prio; /**< In-queue priority.
@@ -364,6 +365,10 @@ struct rd_kafka_op_s {
                         /** Require stable (txn-commited) offsets */
                         rd_bool_t require_stable_offsets;
                         int do_free; /* free .partitions on destroy() */
+                        /** Legacy Stored lookup of a partition: its
+                         *  selected lookup context, owned by the op and
+                         *  carried to the reply. */
+                        void *lookup;
                 } offset_fetch;
 
                 struct {
@@ -410,6 +415,11 @@ struct rd_kafka_op_s {
                         int fatal; /**< This was a ERR__FATAL error that has
                                     *   been translated to the fatal error
                                     *   code. */
+                        rd_bool_t terminal; /**< Unversioned terminal
+                                             *   auto.offset.reset notice:
+                                             *   see
+                                             *   rd_kafka_consumer_err_terminal()
+                                             */
                 } err;             /* used for ERR and CONSUMER_ERR */
 
                 struct {
@@ -453,6 +463,10 @@ struct rd_kafka_op_s {
                         rd_kafka_fetch_pos_t pos;
                         int32_t broker_id; /**< Originating broker, or -1 */
                         char *reason;
+                        /** Fetch reset: applied op version and owned
+                         *  reference to the originating request. */
+                        int32_t version;
+                        rd_kafka_buf_t *request;
                 } offset_reset;
 
                 struct {
@@ -941,19 +955,27 @@ int rd_kafka_op_error_reply(rd_kafka_op_t *rko, rd_kafka_error_t *error);
 
 #define rd_kafka_op_set_prio(rko, prio) ((rko)->rko_prio = prio)
 
-#define rd_kafka_op_err(rk, err, ...)                                          \
+#define rd_kafka_op_err_with_reply(rk, err, reply, ...)                                          \
         do {                                                                   \
                 if (!((rk)->rk_conf.enabled_events & RD_KAFKA_EVENT_ERROR)) {  \
                         rd_kafka_log(rk, LOG_ERR, "ERROR", __VA_ARGS__);       \
                         break;                                                 \
                 }                                                              \
-                rd_kafka_q_op_err((rk)->rk_rep, err, __VA_ARGS__);             \
+                rd_kafka_q_op_err_with_reply((rk)->rk_rep, err, reply, __VA_ARGS__);             \
         } while (0)
+#define rd_kafka_op_err(rk, err, ...) \
+        rd_kafka_op_err_with_reply(rk, err, NULL, __VA_ARGS__)
+
 
 void rd_kafka_q_op_err(rd_kafka_q_t *rkq,
                        rd_kafka_resp_err_t err,
                        const char *fmt,
                        ...) RD_FORMAT(printf, 3, 4);
+void rd_kafka_q_op_err_with_reply(rd_kafka_q_t *rkq,
+                       rd_kafka_resp_err_t err,
+                       const rd_kafka_broker_reply_t *reply,
+                       const char *fmt,
+                       ...) RD_FORMAT(printf, 4, 5);
 void rd_kafka_consumer_err(rd_kafka_q_t *rkq,
                            int32_t broker_id,
                            rd_kafka_resp_err_t err,
@@ -974,6 +996,29 @@ void rd_kafka_share_msgset_err_ops(
     rd_kafka_share_internal_acknowledgement_type ack_type,
     const char *fmt,
     ...) RD_FORMAT(printf, 9, 10);
+
+void rd_kafka_consumer_err_terminal(rd_kafka_toppar_t *rktp,
+                                    int32_t broker_id,
+                                    rd_kafka_resp_err_t err,
+                                    int64_t offset,
+                                    const char *fmt,
+                                    ...) RD_FORMAT(printf, 5, 6);
+
+/** A terminal auto.offset.reset notice and its ListOffsets companion. */
+#define rd_kafka_op_is_terminal_notice(rko)                                    \
+        ((rko)->rko_type == RD_KAFKA_OP_CONSUMER_ERR &&                        \
+         (rko)->rko_u.err.terminal)
+
+void rd_kafka_consumer_err_with_reply(rd_kafka_q_t *rkq,
+                           int32_t broker_id,
+                           rd_kafka_resp_err_t err,
+                           int32_t version,
+                           const char *topic,
+                           rd_kafka_toppar_t *rktp,
+                           int64_t offset,
+                           const rd_kafka_broker_reply_t *reply,
+                           const char *fmt,
+                           ...) RD_FORMAT(printf, 9, 10);
 rd_kafka_op_t *rd_kafka_op_req0(rd_kafka_q_t *destq,
                                 rd_kafka_q_t *recvq,
                                 rd_kafka_op_t *rko,

@@ -189,6 +189,12 @@ struct rd_kafka_topic_s {
              * for at least one partition. */
 
         rd_kafka_resp_err_t rkt_err; /**< Permanent error. */
+        rd_kafka_resp_err_t rkt_notexists_err; /**< The reason of the
+                                                *   accepted NOTEXISTS state,
+                                                *   cleared when the state
+                                                *   leaves NOTEXISTS.
+                                                *   Protected by
+                                                *   rkt_lock. */
 
         rd_kafka_t *rkt_rk;
 

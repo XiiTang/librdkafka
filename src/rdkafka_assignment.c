@@ -122,131 +122,72 @@ static void rd_kafka_assignment_dump(rd_kafka_t *rk) {
 }
 
 /**
- * @brief Apply the fetched committed offsets to the current assignment's
- *        queried partitions.
- *
- * @param err is the request-level error, if any. The caller is responsible
- *            for raising this error to the application. It is only used here
- *            to avoid taking actions.
- *
- * Called from the FetchOffsets response handler below.
+ * @brief The assignment's outstanding OffsetFetch query: the assignment
+ *        version and the keys it asked for.
  */
-static void
-rd_kafka_assignment_apply_offsets(rd_kafka_t *rk,
-                                  rd_kafka_topic_partition_list_t *offsets,
-                                  rd_kafka_resp_err_t err) {
-        rd_kafka_topic_partition_t *rktpar;
+typedef struct rd_kafka_assignment_query_s {
+        int64_t version;
+        rd_kafka_topic_partition_list_t *keys;
+} rd_kafka_assignment_query_t;
 
-        RD_KAFKA_TPLIST_FOREACH(rktpar, offsets) {
-                /* May be NULL, borrow ref. */
-                rd_kafka_toppar_t *rktp =
-                    rd_kafka_topic_partition_toppar(rk, rktpar);
-
-                if (!rd_kafka_topic_partition_list_del(
-                        rk->rk_consumer.assignment.queried, rktpar->topic,
-                        rktpar->partition)) {
-                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
-                                     "Ignoring OffsetFetch "
-                                     "response for %s [%" PRId32
-                                     "] which is no "
-                                     "longer in the queried list "
-                                     "(possibly unassigned?)",
-                                     rktpar->topic, rktpar->partition);
-                        continue;
-                }
-
-                if (err == RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH ||
-                    rktpar->err == RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH) {
-                        rd_kafka_topic_partition_t *rktpar_copy;
-
-                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
-                                     "Adding %s [%" PRId32
-                                     "] back to pending "
-                                     "list because of stale member epoch",
-                                     rktpar->topic, rktpar->partition);
-
-                        rktpar_copy = rd_kafka_topic_partition_list_add_copy(
-                            rk->rk_consumer.assignment.pending, rktpar);
-                        /* Need to reset offset to STORED to query for
-                         * the committed offset again. If the offset is
-                         * kept INVALID then auto.offset.reset will be
-                         * triggered.
-                         *
-                         * Not necessary if err is UNSTABLE_OFFSET_COMMIT
-                         * because the buffer is retried there. */
-                        rktpar_copy->offset = RD_KAFKA_OFFSET_STORED;
-
-                } else if (err == RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT ||
-                           rktpar->err ==
-                               RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT) {
-                        /* Ongoing transactions are blocking offset retrieval.
-                         * This is typically retried from the OffsetFetch
-                         * handler but we can come here if the assignment
-                         * (and thus the assignment.version) was changed while
-                         * the OffsetFetch request was in-flight, in which case
-                         * we put this partition back on the pending list for
-                         * later handling by the assignment state machine. */
-
-                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
-                                     "Adding %s [%" PRId32
-                                     "] back to pending "
-                                     "list because on-going transaction is "
-                                     "blocking offset retrieval",
-                                     rktpar->topic, rktpar->partition);
-
-                        rd_kafka_topic_partition_list_add_copy(
-                            rk->rk_consumer.assignment.pending, rktpar);
-
-                } else if (rktpar->err) {
-                        /* Partition-level error */
-                        rd_kafka_consumer_err(
-                            rk->rk_consumer.q, RD_KAFKA_NODEID_UA, rktpar->err,
-                            0, rktpar->topic, rktp, RD_KAFKA_OFFSET_INVALID,
-                            "Failed to fetch committed offset for "
-                            "group \"%s\" topic %s [%" PRId32 "]: %s",
-                            rk->rk_group_id->str, rktpar->topic,
-                            rktpar->partition, rd_kafka_err2str(rktpar->err));
-
-                        /* The partition will not be added back to .pending
-                         * and thus only reside on .all until the application
-                         * unassigns it and possible re-assigns it. */
-
-                } else if (!err) {
-                        /* If rktpar->offset is RD_KAFKA_OFFSET_INVALID it means
-                         * there was no committed offset for this partition.
-                         * serve_pending() will now start this partition
-                         * since the offset is set to INVALID (rather than
-                         * STORED) and the partition fetcher will employ
-                         * auto.offset.reset to know what to do. */
-
-                        /* Add partition to pending list where serve()
-                         * will start the fetcher. */
-                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
-                                     "Adding %s [%" PRId32
-                                     "] back to pending "
-                                     "list with offset %s",
-                                     rktpar->topic, rktpar->partition,
-                                     rd_kafka_offset2str(rktpar->offset));
-
-                        rd_kafka_topic_partition_list_add_copy(
-                            rk->rk_consumer.assignment.pending, rktpar);
-                }
-                /* Do nothing for request-level errors (err is set). */
-        }
-
-        /* In case of stale member epoch we retry to serve the
-         * assignment only after a successful ConsumerGroupHeartbeat. */
-        if (offsets->cnt > 0 && err != RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH)
-                rd_kafka_assignment_serve(rk);
+static void rd_kafka_assignment_query_destroy(rd_kafka_assignment_query_t *q) {
+        rd_kafka_topic_partition_list_destroy(q->keys);
+        rd_free(q);
 }
 
+
+/**
+ * @brief Put an eligible key back on the pending list for a fresh Stored
+ *        lookup.
+ */
+static void rd_kafka_assignment_requery(rd_kafka_t *rk,
+                                        const rd_kafka_topic_partition_t *key,
+                                        const char *reason) {
+        rd_kafka_topic_partition_t *copy;
+
+        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
+                     "Adding %s [%" PRId32
+                     "] back to pending list for a new committed offset "
+                     "lookup: %s",
+                     key->topic, key->partition, reason);
+        copy = rd_kafka_topic_partition_list_add_copy(
+            rk->rk_consumer.assignment.pending, key);
+        copy->offset = RD_KAFKA_OFFSET_STORED;
+        copy->opaque = NULL;
+}
+
+
+/**
+ * @brief Refuse the committed offset lookup of an eligible key: it stays
+ *        assigned and unstarted.
+ */
+static void rd_kafka_assignment_refuse(rd_kafka_t *rk,
+                                       const rd_kafka_topic_partition_t *key,
+                                       rd_kafka_toppar_t *rktp,
+                                       rd_kafka_resp_err_t err,
+                                       const char *what) {
+        rd_kafka_consumer_err(
+            rk->rk_consumer.q, RD_KAFKA_NODEID_UA, err, 0, key->topic, rktp,
+            RD_KAFKA_OFFSET_INVALID,
+            "Failed to fetch committed offset for "
+            "group \"%s\" topic %s [%" PRId32 "]: %s%s",
+            rk->rk_group_id->str, key->topic, key->partition, what,
+            rd_kafka_err2str(err));
+}
 
 
 /**
  * @brief Reply handler for OffsetFetch queries from the assignment code.
  *
- * @param opaque Is a malloced int64_t* containing the assignment version at the
- *               time of the request.
+ * At final completion every key of the query that is still eligible (in
+ * .queried, with an unchanged applied op version) is settled from the
+ * rows the reply actually decoded: a checked start, a new Stored lookup
+ * (stale member epoch, or an unstable commit the changed assignment cannot
+ * retry), or a refusal with the actual error. A key the reply omitted
+ * never starts from a copied default. Then the query slot is released and
+ * the assignment served.
+ *
+ * @param opaque Is the rd_kafka_assignment_query_t of the request.
  *
  * @locality rdkafka main thread
  */
@@ -257,81 +198,225 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
                                                    rd_kafka_buf_t *request,
                                                    void *opaque) {
         rd_kafka_topic_partition_list_t *offsets = NULL;
-        int64_t *req_assignment_version          = (int64_t *)opaque;
+        rd_kafka_assignment_query_t *query       = opaque;
+        rd_kafka_topic_partition_t *key;
         /* Only allow retries if there's been no change to the assignment,
          * otherwise rely on assignment state machine to retry. */
         rd_bool_t allow_retry =
-            *req_assignment_version == rk->rk_consumer.assignment.version;
+            query->version == rk->rk_consumer.assignment.version;
+        rd_bool_t stale_epoch = rd_false;
+        int eligible_cnt      = 0;
 
         if (err == RD_KAFKA_RESP_ERR__DESTROY) {
-                /* Termination, quick cleanup. */
-                rd_free(req_assignment_version);
+                /* Termination: free the query, serve nothing. */
+                rk->rk_consumer.assignment.query_live = rd_false;
+                rd_kafka_assignment_query_destroy(query);
                 return;
         }
 
+        /* Decode without writing the partitions' committed positions:
+         * only an eligible successful row is applied below. */
         err = rd_kafka_handle_OffsetFetch(
             rk, rkb, err, reply, request, &offsets,
-            rd_true /* Update toppars */, rd_true /* Add parts */, allow_retry);
+            rd_false /* Don't update toppars */, rd_true /* Add parts */,
+            allow_retry);
         if (err == RD_KAFKA_RESP_ERR__IN_PROGRESS) {
                 if (offsets)
                         rd_kafka_topic_partition_list_destroy(offsets);
-                return; /* retrying */
+                return; /* retrying, the query stays outstanding */
         }
 
-        rd_free(req_assignment_version);
+        RD_KAFKA_TPLIST_FOREACH(key, query->keys) {
+                rd_kafka_topic_partition_t *eligible =
+                    rd_kafka_topic_partition_list_find(
+                        rk->rk_consumer.assignment.queried, key->topic,
+                        key->partition);
+                rd_kafka_topic_partition_t *row;
+                rd_kafka_toppar_t *rktp;
+                rd_bool_t current;
+                rd_kafka_resp_err_t row_err;
 
-        /* offsets may be NULL for certain errors, such
-         * as ERR__TRANSPORT. */
-        if (!offsets && !allow_retry) {
-                rd_dassert(err);
-                if (!err)
-                        err = RD_KAFKA_RESP_ERR__NO_OFFSET;
+                if (!eligible) {
+                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
+                                     "Ignoring OffsetFetch "
+                                     "response for %s [%" PRId32
+                                     "] which is no "
+                                     "longer in the queried list "
+                                     "(possibly unassigned?)",
+                                     key->topic, key->partition);
+                        continue;
+                }
 
-                rd_kafka_dbg(rk, CGRP, "OFFSET", "Offset fetch error: %s",
-                             rd_kafka_err2str(err));
-                rd_kafka_consumer_err(
-                    rk->rk_consumer.q, rd_kafka_broker_id(rkb), err, 0, NULL,
-                    NULL, RD_KAFKA_OFFSET_INVALID,
-                    "Failed to fetch committed "
-                    "offsets for partitions "
-                    "in group \"%s\": %s",
-                    rk->rk_group_id->str, rd_kafka_err2str(err));
+                eligible_cnt++;
+                /* May be NULL, borrow ref. */
+                rktp = rd_kafka_topic_partition_toppar(rk, eligible);
+                current = rd_true;
+                if (rktp) {
+                        rd_kafka_toppar_lock(rktp);
+                        current = rktp->rktp_op_version ==
+                                  (int32_t)(intptr_t)eligible->opaque;
+                        rd_kafka_toppar_unlock(rktp);
+                }
+                row = offsets ? rd_kafka_topic_partition_list_find(
+                                    offsets, key->topic, key->partition)
+                              : NULL;
+                row_err = row ? row->err : RD_KAFKA_RESP_ERR_NO_ERROR;
 
-                return;
+                rd_kafka_topic_partition_list_del(
+                    rk->rk_consumer.assignment.queried, key->topic,
+                    key->partition);
+
+                if (!current) {
+                        rd_kafka_assignment_requery(
+                            rk, key, "partition control changed");
+
+                } else if (err == RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH ||
+                           row_err == RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH) {
+                        rd_kafka_assignment_requery(rk, key,
+                                                    "stale member epoch");
+                        stale_epoch = rd_true;
+
+                } else if (err == RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT ||
+                           row_err ==
+                               RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT) {
+                        /* An unchanged assignment retried the request in
+                         * the buffer: its retries are exhausted. A changed
+                         * assignment looks the key up again. */
+                        if (!allow_retry)
+                                rd_kafka_assignment_requery(
+                                    rk, key,
+                                    "on-going transaction is blocking offset "
+                                    "retrieval");
+                        else
+                                rd_kafka_assignment_refuse(
+                                    rk, key, rktp,
+                                    RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT,
+                                    "");
+
+                } else if (err) {
+                        /* Refused by the request-level error reported
+                         * below. */
+
+                } else if (!row) {
+                        rd_kafka_assignment_refuse(
+                            rk, key, rktp, RD_KAFKA_RESP_ERR__BAD_MSG,
+                            "partition missing from the reply: ");
+
+                } else if (row_err) {
+                        rd_kafka_assignment_refuse(rk, key, rktp, row_err, "");
+
+                } else {
+                        /* A checked start: the committed offset, or
+                         * INVALID for no commit, which the partition
+                         * fetcher resolves with auto.offset.reset. */
+                        if (rktp) {
+                                rd_kafka_toppar_lock(rktp);
+                                rktp->rktp_committed_pos =
+                                    rd_kafka_topic_partition_get_fetch_pos(row);
+                                rd_kafka_toppar_unlock(rktp);
+                        }
+                        rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
+                                     "Adding %s [%" PRId32
+                                     "] back to pending "
+                                     "list with offset %s",
+                                     row->topic, row->partition,
+                                     rd_kafka_offset2str(row->offset));
+                        rd_kafka_topic_partition_list_add_copy(
+                            rk->rk_consumer.assignment.pending, row)
+                            ->opaque = NULL;
+                }
         }
 
         if (err) {
                 switch (err) {
                 case RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH:
-                        rk->rk_cgrp->rkcg_consumer_flags |=
-                            RD_KAFKA_CGRP_CONSUMER_F_SERVE_PENDING;
-                        rd_kafka_cgrp_consumer_expedite_next_heartbeat(
-                            rk->rk_cgrp,
-                            "OffsetFetch error: Stale member epoch");
+                        break;
+                case RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT:
                         break;
                 case RD_KAFKA_RESP_ERR_UNKNOWN_MEMBER_ID:
                         rd_kafka_cgrp_consumer_expedite_next_heartbeat(
                             rk->rk_cgrp, "OffsetFetch error: Unknown member");
-                        break;
+                        /* FALLTHRU */
                 default:
-                        rd_kafka_dbg(
-                            rk, CGRP, "OFFSET",
-                            "Offset fetch error for %d partition(s): %s",
-                            offsets->cnt, rd_kafka_err2str(err));
-                        rd_kafka_consumer_err(
-                            rk->rk_consumer.q, rd_kafka_broker_id(rkb), err, 0,
-                            NULL, NULL, RD_KAFKA_OFFSET_INVALID,
-                            "Failed to fetch committed offsets for "
-                            "%d partition(s) in group \"%s\": %s",
-                            offsets->cnt, rk->rk_group_id->str,
-                            rd_kafka_err2str(err));
+                        rd_kafka_dbg(rk, CGRP, "OFFSET",
+                                     "Offset fetch error for %d eligible "
+                                     "partition(s): %s",
+                                     eligible_cnt, rd_kafka_err2str(err));
+                        /* A reply none of whose keys is still eligible
+                         * cannot refuse the current assignment. */
+                        if (eligible_cnt > 0)
+                                rd_kafka_consumer_err(
+                                    rk->rk_consumer.q,
+                                    rd_kafka_broker_id(rkb), err, 0, NULL,
+                                    NULL, RD_KAFKA_OFFSET_INVALID,
+                                    "Failed to fetch committed offsets for "
+                                    "%d partition(s) in group \"%s\": %s",
+                                    eligible_cnt, rk->rk_group_id->str,
+                                    rd_kafka_err2str(err));
                 }
         }
 
-        /* Apply the fetched offsets to the assignment */
-        rd_kafka_assignment_apply_offsets(rk, offsets, err);
+        if (stale_epoch) {
+                /* Serve the requeued keys only after a successful
+                 * ConsumerGroupHeartbeat: the Stored submitter waits for
+                 * this gate, which the heartbeat clears before serving. */
+                rk->rk_cgrp->rkcg_consumer_flags |=
+                    RD_KAFKA_CGRP_CONSUMER_F_SERVE_PENDING;
+                rd_kafka_cgrp_consumer_expedite_next_heartbeat(
+                    rk->rk_cgrp, "OffsetFetch error: Stale member epoch");
+        }
 
-        rd_kafka_topic_partition_list_destroy(offsets);
+        if (offsets)
+                rd_kafka_topic_partition_list_destroy(offsets);
+        rd_kafka_assignment_query_destroy(query);
+
+        /* Release the query slot, then serve pending work. */
+        rk->rk_consumer.assignment.query_live = rd_false;
+        rd_kafka_assignment_serve(rk);
+}
+
+
+/**
+ * @brief Request a started partition stop and mark it as awaiting a stop reply.
+ *
+ * rktp_started is cleared only when the stop reply is served, so a second
+ * removal pass may see rktp_started while the first stop is still outstanding.
+ * Keep the outstanding-stop state on the assignment thread instead of peeking
+ * at the broker thread's fetch state.
+ */
+static void rd_kafka_assignment_request_stop(rd_kafka_assignment_t *assignment,
+                                             rd_kafka_toppar_t *rktp,
+                                             rd_kafka_q_t *stop_replyq) {
+        if (!rktp->rktp_started || rktp->rktp_wait_stop)
+                return;
+
+        rd_assert(assignment->started_cnt > 0);
+        rd_kafka_toppar_lock(rktp);
+        rktp->rktp_wait_stop = rd_true;
+        rd_kafka_toppar_unlock(rktp);
+        assignment->wait_stop_cnt++;
+        rd_kafka_toppar_op_fetch_stop(rktp, RD_KAFKA_REPLYQ(stop_replyq, 0));
+}
+
+
+/**
+ * @brief Mark a stop reply as served for the partition.
+ */
+static void rd_kafka_assignment_complete_stop(rd_kafka_assignment_t *assignment,
+                                              rd_kafka_toppar_t *rktp) {
+        rd_assert(assignment->wait_stop_cnt > 0);
+        assignment->wait_stop_cnt--;
+
+        rd_assert(rktp->rktp_wait_stop);
+        rd_kafka_toppar_lock(rktp);
+        rktp->rktp_wait_stop = rd_false;
+        rd_kafka_toppar_unlock(rktp);
+
+        rd_assert(rktp->rktp_started);
+        rktp->rktp_started = rd_false;
+
+        rd_assert(assignment->started_cnt > 0);
+        assignment->started_cnt--;
 }
 
 static void rd_kafka_share_assignment_serve_removals(rd_kafka_t *rk) {
@@ -483,6 +568,9 @@ static int rd_kafka_assignment_serve_removals0(rd_kafka_t *rk,
 
                 rd_kafka_toppar_unlock(rktp);
 
+                if (rk->rk_consumer.recordq)
+                        rd_kafka_toppar_recordq_remove(rktp);
+
                 rd_kafka_dbg(rk, CGRP, "REMOVE",
                              "Removing %s [%" PRId32
                              "] from assignment "
@@ -570,7 +658,9 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
             rk->rk_cgrp ? rd_kafka_cgrp_get_coord(rk->rk_cgrp) : NULL;
         rd_bool_t can_query_offsets =
             coord && rk->rk_consumer.wait_commit_cnt == 0 &&
-            rk->rk_consumer.assignment.queried->cnt == 0;
+            !rk->rk_consumer.assignment.query_live &&
+            !(rk->rk_cgrp && (rk->rk_cgrp->rkcg_consumer_flags &
+                              RD_KAFKA_CGRP_CONSUMER_F_SERVE_PENDING));
         int i;
 
         if (can_query_offsets)
@@ -601,7 +691,8 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                          * auto.offset.reset.
                          *
                          * Start fetcher for partition and forward partition's
-                         * fetchq to consumer group's queue. */
+                         * fetchq to the group queue unless the assignment
+                         * already owns its separate record route. */
 
                         rd_kafka_dbg(rk, CGRP, "SRVPEND",
                                      "Starting pending assigned partition "
@@ -624,7 +715,8 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                         rd_kafka_toppar_op_fetch_start(
                             rktp,
                             rd_kafka_topic_partition_get_fetch_pos(rktpar),
-                            rk->rk_consumer.q, RD_KAFKA_NO_REPLYQ);
+                            rk->rk_consumer.recordq ? NULL : rk->rk_consumer.q,
+                            RD_KAFKA_NO_REPLYQ);
 
 
                 } else if (can_query_offsets) {
@@ -641,8 +733,12 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                         rd_kafka_topic_partition_list_add_copy(
                             partitions_to_query, rktpar);
 
+                        rd_kafka_toppar_lock(rktp);
                         rd_kafka_topic_partition_list_add_copy(
-                            rk->rk_consumer.assignment.queried, rktpar);
+                            rk->rk_consumer.assignment.queried, rktpar)
+                            ->opaque =
+                            (void *)(intptr_t)rktp->rktp_op_version;
+                        rd_kafka_toppar_unlock(rktp);
 
                         rd_kafka_dbg(rk, CGRP, "SRVPEND",
                                      "Querying committed offset for pending "
@@ -685,8 +781,11 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
 
 
         if (partitions_to_query->cnt > 0) {
-                int64_t *req_assignment_version = rd_malloc(sizeof(int64_t));
-                *req_assignment_version = rk->rk_consumer.assignment.version;
+                rd_kafka_assignment_query_t *query = rd_malloc(sizeof(*query));
+                query->version = rk->rk_consumer.assignment.version;
+                query->keys =
+                    rd_kafka_topic_partition_list_copy(partitions_to_query);
+                rk->rk_consumer.assignment.query_live = rd_true;
 
                 rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
                              "Fetching committed offsets for "
@@ -702,7 +801,7 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                     RD_KAFKA_REPLYQ(rk->rk_ops, 0),
                     rd_kafka_assignment_handle_OffsetFetch,
                     /* Must be freed by handler */
-                    (void *)req_assignment_version);
+                    query);
         }
 
         if (coord)
@@ -1001,11 +1100,15 @@ rd_kafka_assignment_add(rd_kafka_t *rk,
                 if (rktpar->offset == RD_KAFKA_OFFSET_INVALID)
                         rktpar->offset = RD_KAFKA_OFFSET_STORED;
 
-                /* Get toppar object for each partition.
-                 * This is to make sure the rktp stays alive while unassigning
-                 * any previous assignment in the call to
-                 * assignment_clear() below. */
-                rd_kafka_topic_partition_ensure_toppar(rk, rktpar, rd_true);
+                /* Obtain every handle before the mark/use pass below.
+                 * Creation admits each actual handle at its native entry;
+                 * refusal can leave admitted local handles, but no missing
+                 * handle is marked or used as an assignment. */
+                if (!rd_kafka_topic_partition_ensure_toppar(rk, rktpar, rd_true))
+                        return rd_kafka_error_new(
+                            RD_KAFKA_RESP_ERR__PARTITION_POPULATION,
+                            "Assignment exceeds partition.population.max %d",
+                            rk->rk_conf.partition_population_max);
         }
 
         /* Mark all partition objects as assigned and reset the stored
@@ -1020,6 +1123,12 @@ rd_kafka_assignment_add(rd_kafka_t *rk,
 
                 rd_assert(!(rktp->rktp_flags & RD_KAFKA_TOPPAR_F_ASSIGNED));
                 rktp->rktp_flags |= RD_KAFKA_TOPPAR_F_ASSIGNED;
+
+                /* An accepted assignment can receive partition notices
+                 * while waiting for an offset, even if Fetch never starts. */
+                if (rk->rk_consumer.recordq)
+                        rd_kafka_q_fwd_set(rktp->rktp_fetchq,
+                                           rk->rk_consumer.recordq);
 
                 /* Reset the stored offset to INVALID to avoid the race
                  * condition described in rdkafka_offset.h */

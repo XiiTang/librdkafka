@@ -1,0 +1,791 @@
+# Boundless librdkafka native patches
+
+Base release 2.16.0 includes the cluster ID copy, atomic and OIDC build
+paths, timer snapshot, consumer heartbeat handling and FETCH_STOP guard.
+Retain the full-width atomic regression and the coordinator deadline timer.
+The position-version and record progress checkpoints apply to ordinary
+consumer Fetch. Preserve the release's separate ShareFetch ownership.
+
+A destroy with `RD_KAFKA_DESTROY_F_NO_CONSUMER_CLOSE` ends the commits waiting
+for a group coordinator at once instead of `session.timeout.ms` after
+termination began: that flag calls for immediate termination and nothing waits
+for those commits, while rust-rdkafka's caller-owned close destroys with it
+(Boundless #66). Test 0084_destroy_flags_mock: destroy took 30000 ms before,
+under 1 ms after. Before #5457, Boundless's send_offsets test without a group coordinator
+waited without end; its 0105 subtest passes after. Tests 0084, 0105
+(full), 0106, 0113, 0116 and 0117 pass on macOS arm64.
+
+A manual OffsetCommit is sent again only while it was never transmitted
+(Boundless W7b). Upstream (`e1db7eaa`) retries a transmitted OffsetCommit up to
+twice (#3398), including COORDINATOR_LOAD_IN_PROGRESS and an all-partitions
+UNKNOWN_TOPIC_OR_PART reply. It also defers a commit that failed with a
+transport error, NOT_COORDINATOR or COORDINATOR_NOT_AVAILABLE until the
+coordinator returns, then sends it again. These retries do not serialize
+overlapping commits: a later commit can pass an older request during retry
+backoff, and the stale retry can overwrite the newer commit.
+
+For ordinary nontransactional commits, COORDINATOR_LOAD_IN_PROGRESS and an
+all-partitions UNKNOWN_TOPIC_OR_PART reply prove that the requested offsets
+were not appended. The fork still returns these refusals to the program,
+which decides whether to commit again, at the cost of upstream's automatic
+recovery. A mixed reply is not proof that every partition was unapplied.
+Transport failures, NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE and
+REQUEST_TIMED_OUT can instead leave the result ambiguous. Even a certainly
+unapplied request can become stale before its retry, so the fork keeps the
+same no-transmitted-retry policy for both kinds of failure.
+
+The request uses upstream's RD_KAFKA_REQUEST_NO_RETRIES, under which
+rd_kafka_buf_retry() retries a buffer only while rd_kafka_buf_was_sent() is
+false, and the consumer group defers only a commit whose request was never
+transmitted. A transmitted commit that fails ends with its error. KIP-848's
+re-commit of automatic commits after STALE_MEMBER_EPOCH is unchanged. Test 0117
+offset_commit_resent_only_if_never_transmitted: before, the transmitted commit
+was sent again and returned NO_ERROR (with only the retry limit, the deferral
+still sent it again); after, it ends with ERR__TRANSPORT, the
+never-transmitted commit is retried once and succeeds, the broker receives 2 OffsetCommits and offset 2
+stays committed. 0117's REQUEST_TIMED_OUT test and 0143's offset_commit test
+now assert one OffsetCommit and the commit error (before: 2 requests and
+success). All local tests pass on macOS arm64 with the classic and consumer
+group protocols; 0143's FindCoordinator timing failed twice under the consumer
+protocol on a loaded host and passed three reruns, a fixture defect that
+Boundless #309 below corrects.
+
+## Boundless #309: 0143 FindCoordinator fixture
+
+Test only; native behavior is unchanged. 0143's `test_find_coordinator` created
+the consumer before installing the four FindCoordinator errors. Coordinator
+discovery starts at creation on the native thread, so a query answered first
+leaves the next one 600 s away and the errors are never consumed. It also
+measured the gap after the first FindCoordinator, whose reply retires the
+bootstrap broker and resets the query interval by design
+(`rdkafka_cgrp.c` `_DESTROY_BROKER`), and asserted no minimum number of gaps.
+The subtest now installs the errors before creating the consumer, skips the
+gap after the first FindCoordinator, measures only the `num_retries - 1` gaps
+that follow an error reply (the query after the last error is answered, and a
+later one is not a retry) with the existing bounds, and asserts that all of
+them were measured. On macOS arm64 (CMake Debug, static, no SSL/SASL), full
+0143 at `d8fbe0cf` passed with the classic (load 21.8) and consumer (load 7.9)
+group protocols, the race not reproducing; with this change both passed
+(loads 58.7 and 85.1).
+
+## Boundless #308: transactional requests sent again only if unprocessed
+
+A failed AddOffsetsToTxn, TxnOffsetCommit or EndTxn attempt is sent again only
+when the coordinator cannot have processed it: it was never transmitted, or
+the coordinator refused it before acting. Upstream (`d8fbe0cf`) resends a
+transmitted AddOffsetsToTxn and EndTxn through `rd_kafka_buf_retry()` with
+`RD_KAFKA_REQUEST_MAX_RETRIES` after transport loss, request expiry,
+COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR, REQUEST_TIMED_OUT,
+COORDINATOR_LOAD_IN_PROGRESS, CONCURRENT_TRANSACTIONS and (AddOffsetsToTxn)
+UNKNOWN_TOPIC_OR_PART, and a TxnOffsetCommit through a fresh coordinator
+request after 500 ms for the same errors; the Java client re-enqueues all
+three on disconnect. A transmitted original can still be waiting in a broker
+request handler when the automatic copy succeeds and the transaction moves
+on; it then acts on later work: a late AddOffsetsToTxn reopens a completed
+transaction as ONGOING, which later times out and fences the epoch, a late
+TxnOffsetCommit replaces a later offset in the same transaction, and a late
+EndTxn (v0-1 carries only ID, epoch and result) commits or aborts the next
+transaction.
+
+`rd_kafka_txn_may_resend()` in `rdkafka_txnmgr.c` is the one check the three
+resend sites call. It allows a resend when `rd_kafka_buf_was_sent()` is false,
+or the answer is CONCURRENT_TRANSACTIONS (a pending transition or PREPARE state
+for AddPartitions and EndTxn, failed transaction verification before the
+TxnOffsetCommit write), or, for TxnOffsetCommit only, COORDINATOR_LOAD_IN_PROGRESS
+(the loading check precedes record generation). The transaction coordinator
+can answer COORDINATOR_LOAD_IN_PROGRESS for AddOffsetsToTxn and EndTxn after a
+successful log append, so it proves nothing there. Unlike W7b, refusals are
+still resent: the transactional API runs one call at a time, so a refused
+attempt, which had no effect, cannot act on later work. Every other failure
+is returned as a retriable error:
+
+- AddOffsetsToTxn keeps the existing retriable result. An attempt the
+  coordinator may have appended (NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE,
+  REQUEST_TIMED_OUT, COORDINATOR_LOAD_IN_PROGRESS, UNKNOWN_TOPIC_OR_PART)
+  keeps its participation in `txn_req_cnt`, as `_TRANSPORT`/`_TIMED_OUT`
+  already did, so abort_transaction() of an offsets-only transaction still
+  sends EndTxn instead of completing locally while the broker transaction
+  stays ONGOING. The cost upstream already accepts after transport loss:
+  when such an attempt was in fact not appended, that EndTxn finds no ongoing
+  transaction and INVALID_TXN_STATE is fatal.
+- TxnOffsetCommit returns the retriable error without requiring abort; the
+  API-timeout branch is unchanged.
+- EndTxn steps COMMITTING_TRANSACTION back to BEGIN_COMMIT (a new valid
+  transition) and ABORTING_TRANSACTION back to BEGIN_ABORT, as upstream does
+  for a failed abort, so the application's resumed commit_transaction() or
+  abort_transaction() sends a new EndTxn instead of waiting for one no longer
+  in flight.
+
+Builders keep `MAX_RETRIES`: a never-transmitted or refused attempt is retried
+until the API timeout as before. The other group requests keep upstream's
+retries:
+
+- SyncGroup: a repeat in another generation gets ILLEGAL_GENERATION; in STABLE
+  the coordinator returns the current assignment and ignores the repeated one,
+  and a pending write is re-checked by generation. No stale payload overwrites
+  later state.
+- Classic Heartbeat validates member and generation and only reschedules the
+  session timer; it carries no payload to replay.
+- ConsumerGroupHeartbeat keeps upstream's retries: the next ordinary heartbeat
+  can carry the same epoch and subscription, leaving the late-original route;
+  heartbeats carry no sequence to fence it.
+
+Regression, 0105 on macOS arm64 (CMake Debug, static, no SSL/SASL):
+`do_test_txn_resent_only_if_unprocessed` runs each of AddOffsetsToTxn,
+TxnOffsetCommit, EndTxn(commit) and EndTxn(abort) against a transmitted
+request answered only after it timed out, NOT_COORDINATOR,
+CONCURRENT_TRANSACTIONS and COORDINATOR_LOAD_IN_PROGRESS, counting requests
+with mock request tracking. Before (new test against `d8fbe0cf` source): the
+no-answer, NOT_COORDINATOR and (except TxnOffsetCommit) loading cases were
+sent again and succeeded, so the expected failure was missing; the
+CONCURRENT_TRANSACTIONS and TxnOffsetCommit loading cases passed. After: those
+cases fail retriable, not abortable or fatal, after 1 request and the
+application's repeat sends exactly 1 more and succeeds; refusals still take 2
+requests and succeed. `do_test_txn_abort_after_ambiguous_add_offsets`: an
+offsets-only transaction whose AddOffsetsToTxn is answered NOT_COORDINATOR
+fails send_offsets retriable and abort then sends 1 EndTxn (before:
+send_offsets succeeded after the resend). Changed to assert the rule:
+`recoverable_errors`, `endtxn_infinite`, `endtxn_timeout` and `txn_req_cnt`
+now inject refusals for the internal retries they test; `endtxn_errors`
+scenarios #0-#2 expect a retriable COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR
+or COORDINATOR_LOAD_IN_PROGRESS and an explicit repeat;
+`endtxn_timeout_inflight` expects the resumed call to fail retriable when the
+in-flight EndTxn times out, and a third call to succeed; `switch_coordinator`
+and `switch_coordinator_refresh` repeat commit/abort or send_offsets after a
+retriable NOT_COORDINATOR; `offset_commit_doesnt_retry_too_quickly` uses
+COORDINATOR_LOAD_IN_PROGRESS for the 500 ms retry delay it measures.
+`send_offsets_concurrent_is_retried` and `disconnected_group_coord` (the
+never-transmitted resend) are unchanged. Full 0105 passes with the classic
+and consumer group protocols. The group test 0117 passes with both
+protocols; 0147 and 0148 pass with the consumer protocol and skip with the
+classic one, which they do not support; and 0102's mock subtest passes with the consumer protocol (the
+mock cluster does not implement static membership for the classic one). The
+full local suite (`-l`) passes with both protocols apart from 0138, whose
+failure is the W5-D6 fault corrected below (Boundless #440).
+
+## W17d: configured populations and linear aborted transaction storage
+
+The pinned upstream client creates bootstrap, metadata and coordinator brokers
+and topic/desired partition handles without aggregate admission. The new optional
+`broker.population.max` and `partition.population.max` properties default to zero
+(upstream behavior); positive selections admit at their native owners before
+creation and retain places until final destruction. Logical coordinator places
+are included at client construction; the fixed INTERNAL dummy is infrastructure.
+Exhaustion retains a distinct fatal population code. Topic, produce, lookup and
+assignment paths propagate refusal without null dereferences, retries or
+fabricated success. An eager assignment can already have cleared its previous
+assignment when addition refuses, as upstream does for other addition errors.
+The existing first pass obtains and checks each handle before marking the assignment; it uses actual per-creation admission, without a quota predictor. The patch preserves those actual effects. Broker list removal no longer refunds
+a place while its broker object remains alive. Native threads, supplied transport,
+close and transmitted-commit retry behavior are unchanged.
+
+Upstream preallocates the complete Fetch aborted-transaction count for every
+PID, giving quadratic storage for distinct PIDs. Per-PID offset vectors now grow
+with their actual entries using checked sizes, without a new limit; the existing
+Fetch array-count decoder bound and read-committed lookup/pop/sort behavior stay.
+
+Regression evidence (macOS arm64, work branch): `TESTS=0146,0000
+RD_UT_TEST=aborted_txns .../test-runner -p1 -Q -l` passed. Population paths cover
+bootstrap/learned brokers, logical group allowance, retained replacement after
+list removal, UA/desired/metadata growth and assignment refusal. The retained
+broker test gates its real thread-exit interceptor, then observes refusal while
+the decommissioned object remains alive; the retained toppar test holds its real
+handle. The aborted suite checks linear aggregate slots, repeated PID offsets,
+next/pop and the existing Fetch count decoder at and beyond its bound. These
+focused results do not claim a complete native lane.
+
+## W5-D6: preserve the reply selected by the existing error owner
+
+Upstream v2.12.1 (`e1db7eaa`) reduces decoded errors to native integers and
+fallback C strings. SaslAuthenticate 58 becomes `_AUTHENTICATION`, admin timeout
+7 can become success, and unrelated requests purged by a broker failure inherit
+its native error. These values cannot establish which request the peer refused.
+The optional immutable `rd_kafka_broker_reply_t` keeps the original API/version,
+signed wire code, addressed broker, resource key and decoded-length explanation
+on the existing response, error, event, message or keyed result owner. Public
+getters borrow it; copies and destruction follow those owners. No public setter,
+client error history or new completion event is introduced.
+
+The richer synchronous metadata/watermark/offset/group entries share upstream's
+implementation and return its unchanged overall status. They transfer completed
+keyed results before the existing reply destruction, including error completion.
+Legacy entry points retain their success-only conventions. Group listing retains
+each broker's failed callback independently of the last scalar status, and
+publishes only fully decoded groups/members; upstream's early counts otherwise
+expose null fields when returning partial data. Unanswered offset inputs are
+invalidated by the richer entry rather than reported as broker-returned offsets.
+
+Transaction and first-fatal reply copies use the existing locks and source
+selection. A previously selected local abortable error remains the EndTxn
+answer even if EndTxn subsequently receives a peer error. Produce results,
+metadata cache copies, DeleteRecords fanout and consumer error events carry the
+selected source through their existing transfers. Transport failures, local
+parse/state errors, intermediate retry replies and synthesized EOF have no reply.
+
+Upstream's Fetch EOF synthesis can overwrite a received partition refusal on an
+empty partition. It now requires a successful response before synthesizing EOF;
+Apache Kafka's FetchCollector.initialize likewise handles errors before successful
+fetch state. The real empty-partition Fetch regression otherwise receives no
+application error. Fetch request-level errors retain request scope. This changes
+neither the existing application-error branches nor their suppression/backoff.
+
+Comparison with upstream: existing codec/correlation, retry actions, transaction
+flags, deadlines, callback dispatch, purge and close stay in place; the prior
+no-transmitted-OffsetCommit-retry patch remains intact. Reply custody is attached
+only after successful decoding and only to the result selected for publication.
+Length-bearing peer text stays separate from native fallback diagnostics.
+
+Regression entry points: native `0000`, `RD_UT_TEST=failure_rows`, drives the
+actual ListGroups/DescribeGroups callbacks (callback ordering, multiple broker
+refusals and incomplete tails) and EndTxn's earlier-local-error selection. The
+consumer fork's `test_failure_rows` drives actual admin/offset/group frames,
+empty-partition Fetch through both Rust routes, transaction/fatal custody and
+owner destruction. Focused revision/platform results are recorded with the
+consumer implementation; no complete native lane is claimed here.
+
+
+### W5-D6 review corrections: Produce keys and full-i32 formatting
+
+The Produce decoder skipped TopicName below version 10, although D6's selected
+reply used it for every supported version. It now uses the existing string
+decoder unconditionally; version-specific leader tags and retry selection stay
+unchanged. The consumer's existing real Produce outcome regression negotiates
+version 9 as well as retaining the 30000 default-version case, and checks the
+ordinary result and publication-child capture after native destruction.
+
+At upstream v2.12.1 (`e1db7eaa`) and the prior pin, err2str/err2name subtract
+RD_KAFKA_RESP_ERR__BEGIN before checking the range. Safe UnknownCode(i32::MAX)
+therefore reaches signed overflow. Both native entries now short-circuit on the
+existing range guards before index arithmetic, preserving known output and the
+native Err-N?/ERR_N? fallbacks. The existing Rust native-formatting test exercises
+both i32 extremes through name and Display; sanitizer results are recorded with
+the review correction validation.
+
+The existing group callback unit now identifies errors by distinct decoded broker
+ids rather than collection position. Both callback schedules, two refusals,
+overall native status and complete-group-prefix assertions remain.
+
+
+Review-correction validation on macOS arm64: the native build and both
+`RD_UT_TEST=failure_rows` units pass (including keyed broker lookup and both
+callback schedules). At the same native source, Rust 1.97.0's existing
+`types::tests::test_display_error` passes for EOF and both full-i32 extremes
+through name and Display with native CFLAGS `-fsanitize=undefined
+-fno-sanitize-recover=undefined` and `UBSAN_OPTIONS=halt_on_error=1`. The Rust
+harness explicitly links the Apple Clang UBSan runtime; an initial link without
+that runtime failed before running the test. No sanitizer report occurs in the
+passing run. This remains a focused correction check, not a full native lane.
+
+### W5-D6 correction: reply custody for admin offset results (Boundless #440)
+
+W5-D6 read the API key and version for a partition's or group's reply from
+`request` in the shared `rd_kafka_handle_OffsetCommit` and
+`rd_kafka_handle_OffsetFetch`. The admin parsers
+(`rd_kafka_AlterConsumerGroupOffsetsResponse_parse`,
+`rd_kafka_ListConsumerGroupOffsetsResponse_parse`) call those handlers
+without a request buffer, so a broker error in either admin result
+dereferenced NULL in `rd_kafka_broker_reply_new`: 0138's
+`AlterConsumerGroupOffsets_errors` never got its result (the process faults;
+on macOS it shows as a hang until the runner's timeout). Upstream
+(`e1db7eaa`) passes 0138. W7b was not involved: the admin parser calls the
+handler with `ignore_cgrp`, which never resends.
+
+Both handlers now take that identity from the response they parsed, which
+carries its request's header (`rd_kafka_req_response`), as the admin
+topic/config/group parsers already do. All 35 reply-custody calls were
+checked; only these handlers can see a NULL request. No API, lock or retry
+changes.
+
+Regression, 0138 on macOS arm64 (CMake Debug, static, no SSL/SASL): the
+existing `AlterConsumerGroupOffsets_errors` subtests and the new
+`ListConsumerGroupOffsets_errors` (an injected OffsetFetch
+GROUP_AUTHORIZATION_FAILED reaches the result) pass with the classic and
+consumer group protocols. Before (work-branch test, unfixed source), the new
+subtest got no result until the runner killed it.
+
+## Boundless #179: complete header-name octets
+
+Upstream-derived `rd_kafka_header_get_all` discards the stored name length,
+although `rd_kafka_header_add` and copy retain it. The additive
+`rd_kafka_header_get_all_with_name_size` borrows the same name/value pointers
+and also returns the complete name length, excluding the appended terminator.
+Embedded NUL is data; empty names and null versus empty values are preserved.
+An absent index returns `_NOENT` without writing outputs. Legacy getters,
+storage, codecs, ownership, retry and transport behavior are unchanged.
+
+Regression: `rdunittest.c::unittest_header_name_size` drives add/get/copy/get/
+destroy with invalid UTF-8, NUL, empty and duplicate names, null/empty/binary
+values and absent indices. On macOS arm64 at the #179 work-branch source,
+CMake static native build and `TESTS=0000 RD_UT_TEST=header_name_size
+build/tests/test-runner -p1 -Q -l` both exited 0. This is a broker-free getter
+check, not full native/platform acceptance.
+
+## Boundless #442: compressed batches decoded to their end
+
+A Fetch batch's gzip or LZ4 payload yields records only when it decodes to
+its end. Upstream (`e1db7eaa`) and the prior pin decoded only a gzip batch's
+first member, dropping further members and ignoring any bytes after it, and
+`rd_gz_decompress` never returned for a member cut short: pass 2 sizes its
+buffer from pass 1, so a stream without its end met `Z_BUF_ERROR` with
+`avail_out == 0` and its loop spun on the broker thread, which client
+destruction then waits for. `rd_kafka_lz4_decompress` stopped when its input
+ran out, so a frame without its end mark or content checksum was accepted
+(the checksum was never verified).
+
+`rd_gz_decompress_bounded` now decodes every member (RFC 1952 2.2) in both
+passes; a following member is read with gzip-only window bits, while the
+first keeps upstream's gzip/zlib detection. It returns NULL, which the reader
+reports as `_BAD_COMPRESSION`, when the input ends inside a member, when bytes
+after a member do not start one, or when `inflate` can make no progress; its
+`maximum` bounds all members' output together, as `inflateReset2` clears
+`total_out`. `rd_kafka_lz4_decompress` answers `_BAD_COMPRESSION` unless
+`LZ4F_decompress` returned 0, the finished frame (`lz4frame.h`); output growth,
+its receive bound and `_BAD_MSG` for bytes after a finished frame are
+unchanged. The consumer's handling of a failed batch is upstream's: an error
+for the partition at the batch offset, repeated on each fetch.
+
+Mature decoders: the JDK 21 `GZIPInputStream` that Kafka's Java consumer uses
+decodes further members and ignores other bytes after a member;
+CPython's `gzip.decompress` and async-compression (`multiple_members`) decode
+further members and refuse other bytes, as this patch does, and all refuse a
+cut member. Kafka's `Lz4BlockInputStream` refuses a frame without its end
+mark (`PREMATURE_EOS`).
+
+Regression, macOS arm64 (CMake Debug, static, no SSL/SASL):
+`RD_UT_TEST=gzip` (one member; two members in order; a sum over the bound
+refused and at the bound accepted; garbage after a member, a member without
+its trailer, cut inside its deflate data or a second member cut short, and no
+input refused) and `RD_UT_TEST=lz4` (complete frames with and without content
+checksum; without end mark or checksum `_BAD_COMPRESSION`; bytes after the
+frame `_BAD_MSG`; a 1 MiB frame without content size that must grow its
+output decodes fully) pass. Against the previous decoders the gzip unit fails
+at the two members (only the first decoded) and the LZ4 unit at the frame
+without its end mark (accepted). Boundless's
+`protocols::kafka::tests::codecs::a_compressed_batch_reaches_the_program_only_when_decoded_to_its_end`
+drives crafted batches through the Fetch reader. With this patch and #440's
+correction, 0000 (every unit), 0138, 0105 and 0143 pass with the classic and
+consumer group protocols.
+
+Full local suite (`-l`) at `fedec461` on macOS arm64: with the classic group
+protocol every test passes except 0146's `broker_population_max`, which failed
+once at load average 17-20 and passed alone; with the consumer protocol every
+test passes except 0104, which times out in the same way at the prior pin
+`753d47e3` and at upstream `e1db7eaa`. Its follower-down subtest takes down
+the mock broker that coordinates the test's group, and closing the consumer
+then waits for the deferred offset commit until `session.timeout.ms` has
+passed (`rdkafka_cgrp.c`); the consumer protocol keeps the library's 45 s
+default, which exceeds 0104's 50 s limit. Upstream's CI runs this suite with
+`CI=true`, which raises the time-limit multiplier; with it, 0104 passes at
+`e1db7eaa` and at `fedec461`. Full local suites under the consumer protocol
+set `CI=true` as upstream does.
+
+Windows CMake builds include Snappy (Boundless #595). With
+`WITHOUT_WIN32_CONFIG`, on by default for CMake on Windows, `src/CMakeLists.txt`
+defined `WITH_SNAPPY` from a CMake variable that nothing declares, so it was
+always 0: producers refused `compression.codec=snappy` ("snappy not enabled at
+build time") and Snappy batches could not be decoded. Every other build enables
+it unconditionally: `snappy.c` is always compiled, the generated `config.h`
+defines `WITH_SNAPPY 1`, `BUILT_WITH` lists SNAPPY and the Visual Studio
+project's `win32_config.h` defines it too. Upstream (`e1db7eaa`) keeps the
+undeclared variable. This branch now defines it as 1, as `config.h` does.
+Windows 11 x64 at `3f8ff956` through rust-rdkafka `417ae5f5`: Boundless's
+current Kafka 4.3.1 real-peer suite passes 214 tests, including the
+five-codec test whose Snappy selection had been refused before.
+
+## Boundless #1046: the runtime connect callback runs without the broker lock
+
+`runtime_connect_cb` is called with no broker lock held. Under `rkb_lock` the
+transport copies `rkb_nodename` with `rd_strdupa`, unlocks, and passes the copy,
+`rkb_runtime_id` (assigned once at broker creation) and the opaque to the
+callback (`rd_kafka_transport_connect`). Boundless's supplied transport performs
+the whole dial in that callback (proxy, TLS, the frozen identity, its deadline)
+and waits for its Tokio runtime there. While the callback held `rkb_lock`,
+every broker scan stopped at that broker for the dial: the idempotent PID timer
+(`rd_kafka_idemp_pid_timer_cb`, under `rd_kafka_wrlock(rk)`, via
+`rd_kafka_broker_random0`) and the 1 s timer's `rd_kafka_connect_any`. With the
+PID timer stuck holding `rk`'s write lock, a Produce on the runtime thread
+(`rd_kafka_producev` → `rd_kafka_topic_new0`) waited for `rk`. The runtime the
+dial needed could then never run, and the operation, its cutoff and the
+connection hung (Boundless #1046). With `connect_any` stuck, every main-thread
+timer stopped for the length of the dial.
+
+Upstream (`40b8217`, and the 2.12.1 base) holds `rkb_lock` across the plain
+`connect_cb` only to borrow `rkb_nodename` ("for rkb_nodename"). It releases the
+lock before interpreting the return and runs its only blocking connect step,
+the host lookup, unlocked (`rd_kafka_broker_connect`). Its SASL client copies
+the nodename under the lock and calls the provider unlocked
+(`rd_kafka_sasl_client_new`), and this branch's runtime SASL hooks already run
+that way. This patch applies the same pattern to `runtime_connect_cb` only. The
+plain `connect_cb` branch is unchanged. The error and retry handling after the
+return is upstream's and unchanged: on error the unpublished socket is closed
+and the broker takes its transport-failure path and reconnect backoff.
+
+State during the call:
+- Only the broker thread connects. It set CONNECT under the lock before resolve
+  and alone owns `rkb_transport`, the address cursor and the backoff; other
+  threads can only queue ops.
+- A logical broker renamed during the dial (`rd_kafka_broker_set_nodename`)
+  bumps `rkb_nodename_epoch` and queues CONNECT, whose handler retires the
+  connection made from the older name. Nothing checks the copy before the
+  returned transport is installed. That is the same window upstream has between
+  its unlocked resolve and the callback, and after the callback unlocks.
+- Termination waits for the callback to return, as before.
+
+Scope of the guarantee: no librdkafka lock is held while a Boundless callback
+waits for the runtime. A broker thread inside the dial still cannot serve its
+ops, so runtime-side Boundless code must not wait synchronously on broker-thread
+work (blocking `purge`, `flush`, synchronous metadata, destroy). Boundless runs
+those on its maintenance thread or blocking workers; this patch does not change
+that requirement.
+
+Relied on by Boundless `src/protocols/kafka/runtime.rs` (the supplied
+transport's connect closure). Regression:
+`protocols::kafka::tests::outcomes::a_produce_answers_its_cutoff_while_a_broker_dial_waits_on_the_runtime`.
+Its native witness is `rd_kafka_connect_any`'s broker scan, logged while a real
+dial is held in the callback. Evidence, Boundless `7c611a4a`:
+- Linux, with rust-rdkafka `417ae5f5` (librdkafka `3f8ff956`): the test fails
+  at the witness's bound. The broker scans never pass the held broker.
+- Linux, with this patch (rust-rdkafka `9f70fefb`, librdkafka `f7cce2f4`): the
+  test passes.
+- With this patch: the Kafka module tests pass on macOS arm64, the Kafka
+  real-peer suite passes on Linux, and rust-rdkafka's `transport` unit tests
+  pass on Linux (8 of 8). Before the
+fix, a single-thread Boundless reproduction (pool run
+`rt-44e6faa86411433f8c01e1b378d044b4`, Linux) showed the PID timer blocked on the
+broker mutex, Produce blocked on `rk`, and the callback's runtime wait never
+completing.
+
+## Boundless #1071: consumer-wide record prefetch
+
+Upstream 2.12.1 starts assigned fetchers on the group queue. A caller that
+splits partition queues to keep group callbacks moving grants each split its
+own full fetch allowance and can leave first replies on the group queue.
+`enable.consumer.record.queue` installs a single event-only destination
+when the partition is marked assigned. Group, OffsetFetch and other control
+events keep their existing queue. A stored-offset refusal can leave an
+accepted assignment without a started fetcher. Metadata notices for that
+partition still reach the record queue. The Fetch scheduler reads the forwarded counts and bytes as
+before. Responses already requested can pass the scheduling threshold.
+
+Upstream checks the request version before decoding and later concatenates
+the batch through the partition queue. A stop in between can unlink the
+destination, leaving an old reply in the private partition queue. The opt-in
+handoff checks the applied partition version, broker and active route under
+the partition and queue locks before publishing decoded records, versioned
+Fetch errors or EOF and committing their decoded position. An outstanding
+stop also fences publication because an eager replacement can attach its
+record route before the previous stop applies. Issued versions
+still filter delivery as upstream does. Deferred out-of-range position
+resets remain a separate control path (Boundless #1072).
+
+Upstream enqueues version barriers for accumulating batch readers and
+purges only a stale queue prefix. The opt-in event reader needs no batch
+barrier. Applied transitions retire the affected partition's obsolete ops
+throughout the shared queue. Assignment removal reclaims every remaining
+operation of the partition and unlinks its source, including when Fetch
+never started. The source lock serializes that work with singleton
+insertion. An unassigned source drops late notices at the same enqueue
+entry because it has no reader. Native destruction
+disables and empties the shared queue before broker decommissioning.
+
+Linux x86-64 regression 0160 (pool `rt-87e8d562a50f49f99ed49efd2bd59382`)
+checks the first assignment's record route, selective retirement across 32
+completed Pauses, resumption at ordered offsets, and destruction with unread
+responses. It holds a broker reply after preliminary validation across stop
+and re-add and checks that only the replacement offset is published. The
+same run executed and passed all five subtests of upstream regression 0137
+(batch barriers against Kafka 4.3.1) and all three subtests of 0145
+(pause/resume against the mock broker). It executed both subtests of 0160.
+The earlier quick-mode receipt skipped the subtests.
+
+
+Review regression evidence on Linux x86-64, pool
+`rt-31b4447f9d0b415980d12b667a243e60`. 0160 passed three subtests. The
+held Fetch is released both after an eager replacement and during the
+stopped interval before re-add. The latter also drives the Metadata
+singleton publisher and verifies the private source and record queue stay
+empty and the stopped cursor is unchanged. Both replacements deliver from
+offset 1. All five upstream 0137 subtests passed against Kafka 4.3.1 and
+all three 0145 subtests passed against the mock broker.
+
+## Boundless Kafka memory: partition conditions read through position
+
+Upstream 2.12.1 enqueues an error op on the partition's queue from
+`rd_kafka_toppar_enq_error` on every Metadata reply that leaves an assigned or
+desired partition's topic missing or erroring, and from the ListOffsets reply
+handler after every permanent logical-offset lookup failure while
+`auto.offset.reset` queries again. With `enable.consumer.record.queue` both
+reach the shared record queue without passing the Fetch decision, so a reader
+that polls only when it has room accumulates them without bound. Java's
+consumer keeps these conditions as state and reports them when the
+application calls into it; aiokafka and Sarama retry a missing topic silently.
+
+`consumer.partition.conditions` (default false, so upstream behaviour is
+unchanged) stops both enqueues:
+
+- `rd_kafka_toppar_enq_error` returns before enqueuing;
+- the permanent ListOffsets branch still runs `rd_kafka_offset_reset`. When
+  that leaves the partition in `OFFSET_QUERY` or `OFFSET_WAIT` it records the
+  error in the new `rktp_offset_query_err` and enqueues nothing; when the
+  reset recovered from a cached start (fetch state `ACTIVE`) the explanatory
+  error is a debug log only; when it stopped the partition (`NONE`, under
+  `auto.offset.reset=error`) the `AUTO_OFFSET_RESET` and explanatory events
+  are sent once as upstream. The temporary branch records its error while its
+  retry is pending.
+
+`rktp_offset_query_err` is written under the partition lock and cleared only
+when the start is resolved, stopped or replaced: in
+`rd_kafka_toppar_set_fetch_state` when the state leaves
+`OFFSET_QUERY`/`OFFSET_WAIT`, and in `rd_kafka_toppar_fetch_start` and
+`rd_kafka_toppar_seek` after they install a new position. A pause or resume
+version bump keeps it. `rkt_notexists_err` keeps the reason
+`rd_kafka_topic_set_notexists` accepted, written under the topic write lock
+on every accepted call and cleared in `rd_kafka_topic_set_state` when the
+topic leaves `NOTEXISTS`; `rkt_err` and its readers are unchanged.
+
+`rd_kafka_position_conditions()` reads each listed partition's application
+position and both conditions without creating a topic or partition or marking
+one desired: `rd_kafka_topic_find`, then the known or desired partition under
+the topic read lock, then the partition lock, librdkafka's own order. The
+Metadata condition is `rkt_notexists_err` for `NOTEXISTS`, `rkt_err` for
+`ERROR`, `_UNKNOWN_TOPIC` for `UNKNOWN`, and `_UNKNOWN_PARTITION` for an
+`EXISTS` topic whose partition carries `RD_KAFKA_TOPPAR_F_UNKNOWN`. A
+partition whose handle is gone gets the row `rd_kafka_position()` gives:
+`RD_KAFKA_OFFSET_INVALID` and `_UNKNOWN_PARTITION`.
+
+## Boundless Kafka memory: Metadata cache interest retention
+
+Upstream `rd_kafka_parse_Metadata` inserts every topic of every reply into the
+cache through `rd_kafka_metadata_cache_topic_update`, although the loop's
+comment says only requested or existing entries are updated, and entries live
+until `metadata.max.age.ms`. All-topics replies, Program lookups of distinct
+topics or a broker that adds unrequested topics grow the cache between
+expiries. Java's `Metadata.handleMetadataResponse` skips topics for which
+`retainTopic` is false: the consumer retains its subscription, regex matches
+of the latest full update and the transient topics of an offset lookup for
+its duration (`ConsumerMetadata.java`, `OffsetFetcher.java`, 4.3.1).
+
+`metadata.cache.interest` (default false) caches a reply topic only while it
+has an interest: a topic handle, the consumer group subscription (literal
+names, or regex matches stamped by the latest accepted all-topics reply), or
+an in-progress leader lookup. Both leader-lookup entries register their
+topics in a refcounted name list from start until reply or timeout. A reply
+topic without interest is not inserted and an existing entry for it is
+removed. `rd_kafka_metadata_cache_interest_release()` removes an entry at the
+moment its last interest ends, under the cache write lock: at the final
+destroy of a topic handle, at a lookup's release of its names, at a
+subscription change for the names the old subscription held, and, in the
+same locked update that stamps a new full-reply generation, for regex entries
+the new reply no longer lists. The 1 s timer keeps ordinary expiry only.
+Hints (`_WAIT_CACHE` and `_NOENT`) are cache entries under the same rule:
+`rd_kafka_metadata_cache_hint` inserts one only for a topic with an interest,
+and still returns an uninterested topic in its query list, so which topics
+are requested is unchanged and only the coalescing entry is not kept. The
+release and the sweep remove hints as well as valid entries, so a replaced
+subscription's hints go with it. Upstream retires a hint only when a reply for
+it is parsed (`rd_kafka_metadata_cache_purge_hints`) or at its expiry
+(`socket.timeout.ms`); both stay.
+
+The full-reply generation is advanced only under `metadata.cache.interest`,
+through `rd_kafka_metadata_cache_full_generation_next`; with the property off
+the parser and the cache take upstream's path. Generations run `1..INT_MAX`
+and 0 stays "no full reply": at the rollover every entry's generation is
+cleared before the new one starts, so no earlier snapshot can become current.
+A full reply accepted before a regex subscription cached none of its matches,
+so setting a subscription that contains a regex clears `rk_ts_full_metadata`
+and the group's next join requests a new full reply, as Java requests a
+metadata update on a pattern subscription.
+
+Evidence for both properties: Linux x86-64 pool run
+`rt-955771829fae47329a6610fd3fce6a2f` built 2.12.1 with this patch
+(`914ec2bf`) and ran it against a Kafka 4.3.1 broker: `0000_unittests`
+(including the Metadata cache interest unit tests), every
+`0160_consumer_record_queue` subtest, `0137_barrier_batch_consume`,
+`0145_pause_resume_mock`, `0146_metadata_mock` and the other `0045` tests
+passed. `0045_subscribe_many_updates` "with rebalance callback" failed there
+while other broker tests ran in parallel: its direct all-topics Metadata
+request did not list the freshly created `topic99` within 5 s. That test sets
+neither property, and with both off every changed path keeps upstream
+behaviour. Run alone it passed 7 of 8 times on the patch
+(`rt-bf3109a2574e496b9bd9e1d3374624f4`, 2 of 3, the same 5 s wait failing;
+`rt-6d167c3511dd4ba9af2b6ae23226b2c4`, 5 of 5) and 8 of 8 on the base
+(`rt-30cb5f7643a540e791a41a16b3fbda37`, `rt-1f4f8fa7aab944429d3df26982c7d79b`),
+where the same wait took up to 4.3 s of its 5 s.
+
+The hint and generation follow-up (`2d18d2f3`) ran in Linux x86-64 pool run
+`rt-ce139da87665472b83bc6c91be206e0d` against a Kafka 4.3.1 broker, one test
+at a time. CTest ran 6 cases with 0 failures: `0000_unittests` (Metadata cache
+unit tests, including subscription turnover with replies held, counting
+hints, and the generation rollover), `0160` with its 13 subtests, `0137`,
+`0145`, `0146` and `0045` (`subscribe_update`, `subscribe_update_mock`,
+`subscribe_update_racks_mock`, `resubscribe_with_regex` and
+`subscribe_many_updates` passed; `subscribe_update_non_exist_and_partchange`
+and `subscribe_update_topic_remove` skipped: they need the `noautocreate` scenario,
+which this broker setup does not run). The
+pool run itself exited 1: the evidence wrapper required a "PASS (" line from
+`0000_unittests`, which reports its unit tests as `RDUT: PASS` instead. The `0045`
+visibility failure above also occurs on the base: pool run
+`rt-4565f019124c46ff9a020e8338db1923` ran the broker `0045` tests 30 times in
+sequence on unpatched 2.12.1 against one broker, and the first repetition
+already failed the same 5 s wait for `topic99`.
+
+Cache entries are built with `rkmce_full_generation` 0 in both constructors
+(`rd_kafka_metadata_cache_entry_new` and the partition-merge copy), so a hint
+or partial-reply entry is never regex-owned by an indeterminate stamp; a full
+reply stamps its entries after construction. The cache unit test checks a
+hint's zero stamp and that replacing its literal subscription with a matching
+regex, when the latest full reply did not list it, removes the hint.
+
+Evidence for `b7dc5023`, Linux x86-64 against a Kafka 4.3.1 broker, one test
+at a time: pool run `rt-b1b96cb95f624db0bfef84ad47373972` (wrapper exit 1)
+ran 6 CTest cases. `0000_unittests` (both Metadata cache unit tests), `0160`
+with its 13 subtests, `0137`, `0145` and `0045` passed, with the same two
+`noautocreate` `0045` tests skipped. `0146` failed one subtest,
+"producer, two leader changes": its leader-change migration took 1,211 ms
+against a 500 ms bound, a full 1 s spent before the next produce began. The
+same subtest failed once in five `0146` runs on the patch
+(`rt-5fa0f76f080146749a983b681288db17`) and passed in five on the base
+(`rt-2b5790b51a99431fb26fdeb15e85b956`). Run 40 times with every leader-change
+subtest, it passed 160 of 160 on the patch
+(`rt-abee9ce4689d4ae4b7db0065896fcd04`, at most 233 ms) and failed once on the
+base, at 1,205 ms (`rt-7248b7b11309496fb29ffa04a1c48b64`): an intermittent
+mock-cluster delay, not this patch. Pool run
+`rt-2663238a858641c58e64dab9d711ce34` reran `0000` and `0160` through the
+corrected wrapper, which counts `RDUT: PASS` lines for `0000`: exit 0.
+
+## Explicit epoch-zero timestamp
+
+Upstream's legacy timestamp argument maps zero to the producer clock. The
+opt-in exact tag passes zero through the common native message constructor.
+The legacy variadic tag and single and batch APIs retain their clock default.
+Boundless's Produce adapter uses this tag through Rust `BaseRecord`.
+The Boundless Kafka test `epoch_zero_and_an_omitted_produce_timestamp_are_distinct`
+checks the timestamps on consumed records and the original delivery reports.
+
+## Boundless #1072, #1073, #1616: position currency (kafka-2)
+
+Base: `a24ab676` on `boundless` (2.12.1 with the patches above). Compared with
+upstream releases v2.12.1 through v2.16.0 and master `52d97b8d`; none of the
+paths below changed there except the stock batch progress fix.
+
+**Upstream #5213, taken as written.** `7afc6ca6` (released in v2.13.2) is
+cherry-picked unchanged with its `0137-barrier_batch_consume` EOF test: batch
+consume books progress only for a successful `RD_KAFKA_OP_FETCH`, so an error
+notice (EOF, either reset notice) no longer advances the application position.
+Only its CHANGELOG hunk was dropped.
+
+**Application progress only for current-version records**
+(`rd_kafka_fetch_op_app_progress`). Upstream reads the record's version
+outside the partition lock when it books progress; a Seek applied between the
+dequeue version check and the booking moved the new position back. Here the
+check and the write happen under the partition lock, and the batch paths book
+only a position that advances.
+
+**A Stored Seek is refused before a version is issued.** Upstream issues the
+barrier and then resolves Stored in the handler through OffsetFetch, so even a
+Seek it cannot honour discards the queued records of the unchanged position
+(Boundless #1073). `rd_kafka_toppar_op_seek` now answers `_INVALID_ARG` for
+`RD_KAFKA_OFFSET_STORED` and destroys the reply queue; no handler path remains.
+Error path compared with upstream: upstream's handler answered Stored through
+the same reply queue after its OffsetFetch; the refusal replaces that answer
+on the same reply queue contract, and sibling rows of a list Seek are applied.
+
+**Terminal offset reset stays recoverable.** With `auto.offset.reset=error`
+upstream leaves the partition in `NONE` with an error notice that a later
+Pause/Resume or Seek barrier purges or that outlives a replacing Seek.
+The partition now enters `RD_KAFKA_TOPPAR_FETCH_RESET_ERROR`; its notice is
+marked terminal (`rd_kafka_consumer_err_terminal`), survives the version
+purge (`rd_kafka_q_purge_toppar_version` stops at terminal notices) and is
+retired only by an accepted start, stop or Seek, which follow the forwarding
+chain. Seek accepts the state unless a stop is pending (`_STATE`). Upstream's
+error path purges the notice with every barrier; this keeps one notice per
+terminal state and removes it when the state is replaced.
+
+**Fetch replies and definitive Fetch resets apply only to the current
+position.** Upstream checks the broker and fetch version before the reply is
+decoded but publishes records, moves the cursor and starts an
+`OFFSET_OUT_OF_RANGE` reset without rechecking, and its preferred-replica and
+backoff branches act on a stale reply. The selected request buffer
+(`rktp_fetch_request`) is recorded at Fetch build; `rd_kafka_toppar_fetch_current`
+is the one check, and `rd_kafka_toppar_fetch_publish` the final handoff for
+both queues. An out-of-range reset is a callback op holding the request buffer
+and applied only if it is still the selected request at the applied version;
+its `_DESTROY` releases the buffer before any partition lock. Retry/backoff:
+upstream backs off the partition for any error reply; a stale reply here does
+not back off the current position.
+
+**ListOffsets lookups settle only for the selected request; Tail resolves
+once.** Upstream's ListOffsets reply handler retries or refreshes on errors
+even when a newer lookup replaced it, and subtracts the Tail count in
+`rd_kafka_toppar_next_offset_handle`, so an absolute position reached later
+(a truncation correction, a Stored row) was counted back again. The lookup
+context (`rktp_offset_lookup`) is the selection; a stale reply only frees its
+context, with no retry or refresh (upstream retries it). Tail arithmetic moves
+into the reply settlement from the original selector. The cached log-start
+shortcut for `BEGINNING` (upstream still has it) is removed: earliest asks the
+current leader. The offset-query timer acts only in `OFFSET_QUERY`.
+
+**Leader-epoch validation replies act only on the selected validation.**
+Upstream's `OffsetForLeaderEpoch` callback uses a partition flag and applies a
+truncation Seek with version zero, which no fence can reject. The request
+context (`rktp_validation_request`) carries version, position and leader; the
+callback handles `_DESTROY` first and settles only the selected request. A
+truncation correction reserves the next version with `rd_atomic32_cas`, so a
+later issued op wins. Pause/Resume re-arm a pending lookup or validation after
+their version bump (upstream lets the bump orphan them). Retry: a non-current
+reply is dropped instead of retried.
+
+**Assignment OffsetFetch settles every eligible key once.** Upstream allows
+one outstanding query only while `.queried` is non-empty, writes
+`rktp_committed_pos` while decoding, starts an omitted key from its copied
+default (`INVALID`, read as "no commit") and handles stale member epoch only
+for some list shapes. Here a `query_live` flag holds the slot through retries;
+`.queried` holds the eligible keys with their applied op versions; at final
+completion each still-eligible key gets a checked start, a new Stored lookup
+(stale member epoch, behind the heartbeat gate; an unstable commit when the
+assignment changed) or a refusal with its actual error (`_BAD_MSG` for a key
+the reply omitted). A reply with no eligible key emits nothing. Compared with
+upstream's retry path: the in-buffer retry for an unchanged assignment is
+kept; open upstream PR #5589 (coordinator failover requeue) is not merged
+and is not taken.
+
+**Legacy Stored OffsetFetch.** The per-partition broker Stored lookup carries
+its lookup context through the request; only the selected lookup at the
+applied version may start, retry or reset, and a row the reply omitted is
+`_BAD_MSG` instead of the copied default.
+
+**A forced clear refuses a replaced assignment change.** Under a fatal error
+or termination upstream turns every assign call into a full unassign and
+reports success, also for a call that asked for something else. The clear
+still runs, and only a false success is removed: a nonempty `assign()` or
+`incremental_assign()`, and an `incremental_unassign()` whose partitions are
+not exactly the current assignment, answer `_FATAL` (naming the actual fatal
+error) or `_STATE` while terminating. A full unassign keeps the clear's
+result, an empty incremental call is acknowledged, and an
+`incremental_unassign()` of exactly the current assignment, which the clear
+performs, keeps its success: the revoke callback of a closing cooperative
+consumer (upstream 0029, 0117, 0147, 0139 under the consumer protocol).
+
+Tests: `tests/0161-position_currency.c` (Stored Seek refusal incl. legacy API
+and mixed rows, terminal reset recovery with and without Pause/Resume, earliest
+queries the leader, forced-clear assignment results incl. a matching
+`incremental_unassign()`, Tail resolved once);
+upstream `0137` for #5213. Boundless drives the stale-reply paths through its
+own wire relay regressions.
+
+Evidence, Linux x86-64, Debug static build, classic and consumer group
+protocols (tree of this branch's tip; code identical to the tested
+`eb46d645`): pool run `rt-fab07b3d1cc34b0e83066079e2b96167` passed `0117`,
+`0139`, `0147` (consumer only) and `0161` under both protocols;
+`rt-a43b0d0bde734f229a88b32ab2236989` passed `0029` against a Kafka 4.3.1
+broker under both protocols; `rt-3cd4443de7b1455da861eb4650eee4f0` passed
+`0015`, `0034`, `0034_mock` and upstream `0137`; `rt-953079e40be84cd8940f6b8e50ae691d`
+and `rt-9fe17d1b861741be976795d4f4614d9b` passed `0104`, `0143`, `0145`,
+`0146`, `0148` and `0160` (13 subtests) classic, and `0143`/`0145`/`0146`/`0148`
+consumer. Two consumer-protocol failures occur on the unpatched base
+`a24ab676` the same way and are not caused by these patches: `0104` "with
+follower down" close timeout (`rt-fbe001cced5e4451bac244513c457e93`) and
+`0160` `test_cache_regex_subscription` timeout
+(`rt-fad0348cc16047febd3489c13ea9200d`). Boundless's Kafka module with real
+peers passed 270 tests including its kafka-2 regressions on Windows
+(`rt-93bec61202994a58a3d6c3d104aa690a`).

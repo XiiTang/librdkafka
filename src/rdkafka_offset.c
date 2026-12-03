@@ -371,9 +371,11 @@ rd_kafka_commit0(rd_kafka_t *rk,
         if (rktp)
                 rko->rko_rktp = rd_kafka_toppar_keep(rktp);
 
-        if (offsets)
+        if (offsets) {
                 rko->rko_u.offset_commit.partitions =
                     rd_kafka_topic_partition_list_copy(offsets);
+                rd_kafka_topic_partition_list_clear_replies(rko->rko_u.offset_commit.partitions);
+        }
 
         rd_kafka_q_enq(rkcg->rkcg_ops, rko);
 
@@ -647,6 +649,9 @@ rd_kafka_resp_err_t rd_kafka_offset_store(rd_kafka_topic_t *app_rkt,
         rd_kafka_fetch_pos_t pos =
             RD_KAFKA_FETCH_POS(offset + 1, -1 /*no leader epoch known*/);
 
+        if (unlikely(!rkt))
+                return rd_kafka_last_error();
+
         /* Find toppar */
         rd_kafka_topic_rdlock(rkt);
         if (!(rktp = rd_kafka_toppar_get(rkt, partition, 0 /*!ua_on_miss*/))) {
@@ -670,6 +675,8 @@ rd_kafka_offsets_store(rd_kafka_t *rk,
         int i;
         int ok_cnt                   = 0;
         rd_kafka_resp_err_t last_err = RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        rd_kafka_topic_partition_list_clear_replies(offsets);
 
         if (rk->rk_conf.enable_auto_offset_store)
                 return RD_KAFKA_RESP_ERR__INVALID_ARG;
@@ -768,12 +775,91 @@ static rd_kafka_op_res_t rd_kafka_offset_reset_op_cb(rd_kafka_t *rk,
                                                      rd_kafka_q_t *rkq,
                                                      rd_kafka_op_t *rko) {
         rd_kafka_toppar_t *rktp = rko->rko_rktp;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: nothing to apply. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY)
+                return RD_KAFKA_OP_RES_HANDLED;
+
         rd_kafka_toppar_lock(rktp);
         rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
                               rko->rko_u.offset_reset.pos, rko->rko_err, "%s",
                               rko->rko_u.offset_reset.reason);
         rd_kafka_toppar_unlock(rktp);
         return RD_KAFKA_OP_RES_HANDLED;
+}
+
+static rd_kafka_op_res_t
+rd_kafka_offset_reset_fetch_op_cb(rd_kafka_t *rk,
+                                  rd_kafka_q_t *rkq,
+                                  rd_kafka_op_t *rko) {
+        rd_kafka_toppar_t *rktp  = rko->rko_rktp;
+        rd_kafka_buf_t *request  = rko->rko_u.offset_reset.request;
+        int32_t version          = rko->rko_u.offset_reset.version;
+
+        rko->rko_u.offset_reset.request = NULL;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: release the request only. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY) {
+                rd_kafka_buf_destroy(request);
+                return RD_KAFKA_OP_RES_HANDLED;
+        }
+
+        rd_kafka_toppar_lock(rktp);
+        if (rktp->rktp_fetch_reset_version == version)
+                rktp->rktp_fetch_reset_version = 0;
+        /* Apply the policy only to the position the Fetch was for. */
+        if (version == rktp->rktp_op_version &&
+            rktp->rktp_fetch_request == request && !rktp->rktp_wait_stop)
+                rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
+                                      rko->rko_u.offset_reset.pos,
+                                      rko->rko_err, "%s",
+                                      rko->rko_u.offset_reset.reason);
+        else
+                rd_kafka_dbg(rk, TOPIC, "OFFSET",
+                             "%s [%" PRId32
+                             "]: ignoring Fetch offset reset for a replaced "
+                             "position (v%" PRId32 ", current v%" PRId32 ")",
+                             rktp->rktp_rkt->rkt_topic->str,
+                             rktp->rktp_partition, version,
+                             rktp->rktp_op_version);
+        rd_kafka_toppar_unlock(rktp);
+
+        rd_kafka_buf_destroy(request);
+        return RD_KAFKA_OP_RES_HANDLED;
+}
+
+/**
+ * @brief Hand a definitive Fetch error of the current position to the main
+ *        thread's auto.offset.reset policy. The op owns a reference to the
+ *        originating request, whose selection stays the partition's until
+ *        the op is applied, the route migrates or the position is replaced;
+ *        the partition does not fetch at \p version meanwhile.
+ *
+ * @locality broker thread
+ * @locks_required rd_kafka_toppar_lock(rktp), with the Fetch checked current
+ */
+void rd_kafka_offset_reset_fetch(rd_kafka_toppar_t *rktp,
+                                 int32_t broker_id,
+                                 rd_kafka_fetch_pos_t err_pos,
+                                 rd_kafka_resp_err_t err,
+                                 int32_t version,
+                                 rd_kafka_buf_t *request,
+                                 const char *reason) {
+        rd_kafka_op_t *rko =
+            rd_kafka_op_new(RD_KAFKA_OP_OFFSET_RESET | RD_KAFKA_OP_CB);
+        rko->rko_op_cb                    = rd_kafka_offset_reset_fetch_op_cb;
+        rko->rko_err                      = err;
+        rko->rko_rktp                     = rd_kafka_toppar_keep(rktp);
+        rko->rko_u.offset_reset.broker_id = broker_id;
+        rko->rko_u.offset_reset.pos       = err_pos;
+        rko->rko_u.offset_reset.reason    = rd_strdup(reason);
+        rko->rko_u.offset_reset.version   = version;
+        rd_kafka_buf_keep(request);
+        rko->rko_u.offset_reset.request = request;
+        rktp->rktp_fetch_reset_version  = version;
+        rd_kafka_q_enq(rktp->rktp_ops, rko);
 }
 
 /**
@@ -826,33 +912,26 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
         if (pos.offset == RD_KAFKA_OFFSET_INVALID) {
                 /* Error, auto.offset.reset tells us to error out. */
                 if (broker_id != RD_KAFKA_NODEID_UA)
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s (broker %" PRId32 ")",
                             reason, rd_kafka_err2str(err), broker_id);
                 else
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s", reason,
                             rd_kafka_err2str(err));
 
-                rd_kafka_toppar_set_fetch_state(rktp,
-                                                RD_KAFKA_TOPPAR_FETCH_NONE);
-
-        } else if (pos.offset == RD_KAFKA_OFFSET_BEGINNING &&
-                   rktp->rktp_lo_offset >= 0) {
-                /* Use cached log start from last Fetch if available.
-                 * Note: The cached end offset (rktp_ls_offset) can't be
-                 *       used here since the End offset is a constantly moving
-                 *       target as new messages are produced. */
-                extra            = "cached BEGINNING offset ";
-                pos.offset       = rktp->rktp_lo_offset;
-                pos.leader_epoch = -1;
-                rd_kafka_toppar_next_offset_handle(rktp, pos);
+                rd_kafka_toppar_set_fetch_state(
+                    rktp, RD_KAFKA_TOPPAR_FETCH_RESET_ERROR);
 
         } else {
+                /* Beginning, end and tail are resolved by the current
+                 * leader's ListOffsets reply. The log start cached from
+                 * Fetch and lag replies is an observation that may belong
+                 * to an earlier position or leader. */
                 /* Else query cluster for offset */
                 rktp->rktp_query_pos = pos;
                 rd_kafka_toppar_set_fetch_state(
@@ -921,8 +1000,37 @@ static void rd_kafka_offset_validate_tmr_cb(rd_kafka_timers_t *rkts,
 
 
 /**
+ * @brief Request context of an OffsetForLeaderEpoch validation: its
+ *        identity as the partition's selected validation
+ *        (rktp_validation_request), the applied op version, the validated
+ *        position and the leader it was sent to.
+ */
+typedef struct rd_kafka_offset_validation_s {
+        rd_kafka_toppar_t *rktp; /**< Refcounted */
+        int32_t version;         /**< Applied op version */
+        rd_kafka_fetch_pos_t pos; /**< Validated position */
+        const rd_kafka_broker_t *leader; /**< Identity only */
+} rd_kafka_offset_validation_t;
+
+rd_bool_t rd_kafka_offset_validation_sent_to(const void *validation,
+                                             const rd_kafka_broker_t *rkb) {
+        return ((const rd_kafka_offset_validation_t *)validation)->leader ==
+               rkb;
+}
+
+static void
+rd_kafka_offset_validation_destroy(rd_kafka_offset_validation_t *validation) {
+        rd_kafka_toppar_destroy(validation->rktp);
+        rd_free(validation);
+}
+
+/**
  * @brief OffsetForLeaderEpochResponse handler that
  *        pushes the matched toppar's to the next state.
+ *
+ * Only the partition's selected validation, for its applied version,
+ * position and leader, acts: a replaced one releases its own context and
+ * cannot activate, reset, retry, correct or clear the replacement.
  *
  * @locality rdkafka main thread
  */
@@ -932,17 +1040,16 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
                                                         rd_kafka_buf_t *rkbuf,
                                                         rd_kafka_buf_t *request,
                                                         void *opaque) {
-        rd_kafka_topic_partition_list_t *parts = NULL;
-        rd_kafka_toppar_t *rktp                = opaque;
+        rd_kafka_topic_partition_list_t *parts   = NULL;
+        rd_kafka_offset_validation_t *validation = opaque;
+        rd_kafka_toppar_t *rktp                  = validation->rktp;
         rd_kafka_topic_partition_t *rktpar;
         int64_t end_offset;
         int32_t end_offset_leader_epoch;
-        rd_kafka_toppar_lock(rktp);
-        rktp->rktp_flags &= ~RD_KAFKA_TOPPAR_F_VALIDATING;
-        rd_kafka_toppar_unlock(rktp);
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
 
         if (err == RD_KAFKA_RESP_ERR__DESTROY) {
-                rd_kafka_toppar_destroy(rktp); /* Drop refcnt */
+                rd_kafka_offset_validation_destroy(validation);
                 return;
         }
 
@@ -951,8 +1058,30 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
 
         rd_kafka_toppar_lock(rktp);
 
-        if (rktp->rktp_fetch_state != RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT)
-                err = RD_KAFKA_RESP_ERR__OUTDATED;
+        if (rktp->rktp_validation_request != validation ||
+            validation->version != rktp->rktp_op_version ||
+            rktp->rktp_fetch_state !=
+                RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT ||
+            rd_kafka_fetch_pos_cmp(&validation->pos,
+                                   &rktp->rktp_offset_validation_pos) != 0 ||
+            rktp->rktp_leader != validation->leader) {
+                rd_kafka_toppar_unlock(rktp);
+                rd_rkb_dbg(rkb, FETCH, "OFFSETVALID",
+                           "%.*s [%" PRId32
+                           "]: ignoring replaced validation of %s (v%" PRId32
+                           ")",
+                           RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                           rktp->rktp_partition,
+                           rd_kafka_fetch_pos2str(validation->pos),
+                           validation->version);
+                if (parts)
+                        rd_kafka_topic_partition_list_destroy(parts);
+                rd_kafka_offset_validation_destroy(validation);
+                return;
+        }
+
+        /* Settle the selected validation before acting on it. */
+        rktp->rktp_validation_request = NULL;
 
         if (unlikely(!err && parts->cnt == 0))
                 err = RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION;
@@ -979,11 +1108,6 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
                                    rktp->rktp_partition);
                         rd_kafka_toppar_set_fetch_state(
                             rktp, RD_KAFKA_TOPPAR_FETCH_ACTIVE);
-                        goto done;
-
-                } else if (err == RD_KAFKA_RESP_ERR__OUTDATED) {
-                        /* Partition state has changed, this response
-                         * is outdated. */
                         goto done;
                 }
 
@@ -1056,20 +1180,23 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
                             end_offset, end_offset_leader_epoch);
 
                 } else {
-                        rd_kafka_toppar_unlock(rktp);
-
-                        /* Seek to the updated end offset */
+                        /* Seek to the updated, absolute end offset through
+                         * the Seek transition itself, not as a new public
+                         * Seek request. */
                         rd_kafka_fetch_pos_t fetch_pos =
                             rd_kafka_topic_partition_get_fetch_pos(rktpar);
                         fetch_pos.validated = rd_true;
 
-                        rd_kafka_toppar_op_seek(rktp, fetch_pos,
-                                                RD_KAFKA_NO_REPLYQ);
-
-                        rd_kafka_topic_partition_list_destroy(parts);
-                        rd_kafka_toppar_destroy(rktp);
-
-                        return;
+                        if (!rd_kafka_toppar_seek_correction(rktp, fetch_pos,
+                                                             &removed))
+                                rd_rkb_dbg(
+                                    rkb, FETCH, "OFFSETVALID",
+                                    "%.*s [%" PRId32
+                                    "]: truncation correction to %s left to "
+                                    "an op already issued",
+                                    RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                                    rktp->rktp_partition,
+                                    rd_kafka_fetch_pos2str(fetch_pos));
                 }
 
         } else {
@@ -1088,10 +1215,11 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
 
 done:
         rd_kafka_toppar_unlock(rktp);
+        rd_kafka_toppar_destroy_retired(&removed);
 
         if (parts)
                 rd_kafka_topic_partition_list_destroy(parts);
-        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_offset_validation_destroy(validation);
 }
 
 
@@ -1099,8 +1227,20 @@ static rd_kafka_op_res_t rd_kafka_offset_validate_op_cb(rd_kafka_t *rk,
                                                         rd_kafka_q_t *rkq,
                                                         rd_kafka_op_t *rko) {
         rd_kafka_toppar_t *rktp = rko->rko_rktp;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: nothing to apply. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY)
+                return RD_KAFKA_OP_RES_HANDLED;
+
         rd_kafka_toppar_lock(rktp);
-        rd_kafka_offset_validate(rktp, "%s", rko->rko_u.offset_reset.reason);
+        /* Validate only the position and leader it was requested for. */
+        if (rko->rko_u.offset_reset.version == rktp->rktp_op_version &&
+            rko->rko_u.offset_reset.broker_id == rktp->rktp_leader_id &&
+            rd_kafka_fetch_pos_cmp(&rko->rko_u.offset_reset.pos,
+                                   &rktp->rktp_offset_validation_pos) == 0)
+                rd_kafka_offset_validate(rktp, "%s",
+                                         rko->rko_u.offset_reset.reason);
         rd_kafka_toppar_unlock(rktp);
         return RD_KAFKA_OP_RES_HANDLED;
 }
@@ -1118,6 +1258,7 @@ static rd_kafka_op_res_t rd_kafka_offset_validate_op_cb(rd_kafka_t *rk,
 void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
         rd_kafka_topic_partition_list_t *parts;
         rd_kafka_topic_partition_t *rktpar;
+        rd_kafka_offset_validation_t *validation;
         char reason[512];
         va_list ap;
 
@@ -1136,6 +1277,9 @@ void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
                 rko->rko_op_cb                 = rd_kafka_offset_validate_op_cb;
                 rko->rko_rktp                  = rd_kafka_toppar_keep(rktp);
                 rko->rko_u.offset_reset.reason = rd_strdup(reason);
+                rko->rko_u.offset_reset.version   = rktp->rktp_op_version;
+                rko->rko_u.offset_reset.broker_id = rktp->rktp_leader_id;
+                rko->rko_u.offset_reset.pos = rktp->rktp_offset_validation_pos;
                 rd_kafka_q_enq(rktp->rktp_ops, rko);
                 return;
         }
@@ -1184,7 +1328,15 @@ void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
                 return;
         }
 
-        if (rktp->rktp_flags & RD_KAFKA_TOPPAR_F_VALIDATING) {
+        if (rktp->rktp_validation_request) {
+                const rd_kafka_offset_validation_t *ongoing =
+                    rktp->rktp_validation_request;
+                if (ongoing->version != rktp->rktp_op_version ||
+                    ongoing->leader != rktp->rktp_leader ||
+                    rd_kafka_fetch_pos_cmp(&ongoing->pos,
+                                           &rktp->rktp_offset_validation_pos) !=
+                        0)
+                        goto replace;
                 rd_kafka_dbg(
                     rktp->rktp_rkt->rkt_rk, FETCH, "VALIDATE",
                     "%.*s [%" PRId32
@@ -1196,9 +1348,17 @@ void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
                 return;
         }
 
+replace:
+        /* This validation replaces any earlier one before it is sent. */
+        validation          = rd_calloc(1, sizeof(*validation));
+        validation->rktp    = rd_kafka_toppar_keep(rktp);
+        validation->version = rktp->rktp_op_version;
+        validation->pos     = rktp->rktp_offset_validation_pos;
+        validation->leader  = rktp->rktp_leader;
+        rktp->rktp_validation_request = validation;
+
         rd_kafka_toppar_set_fetch_state(
             rktp, RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT);
-        rktp->rktp_flags |= RD_KAFKA_TOPPAR_F_VALIDATING;
 
         /* Construct and send OffsetForLeaderEpochRequest */
         parts  = rd_kafka_topic_partition_list_new(1);
@@ -1208,7 +1368,6 @@ void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
             rktpar, rktp->rktp_offset_validation_pos.leader_epoch);
         rd_kafka_topic_partition_set_current_leader_epoch(
             rktpar, rktp->rktp_leader_epoch);
-        rd_kafka_toppar_keep(rktp); /* for request opaque */
 
         rd_rkb_dbg(
             rktp->rktp_leader, FETCH, "VALIDATE",
@@ -1220,7 +1379,7 @@ void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...) {
 
         rd_kafka_OffsetForLeaderEpochRequest(
             rktp->rktp_leader, parts, RD_KAFKA_REPLYQ(rktp->rktp_ops, 0),
-            rd_kafka_toppar_handle_OffsetForLeaderEpoch, rktp);
+            rd_kafka_toppar_handle_OffsetForLeaderEpoch, validation);
         rd_kafka_topic_partition_list_destroy(parts);
 }
 
@@ -1494,7 +1653,9 @@ void rd_kafka_offset_query_tmr_cb(rd_kafka_timers_t *rkts, void *arg) {
                      rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
                      rd_kafka_fetch_pos2str(rktp->rktp_query_pos),
                      rd_kafka_fetch_states[rktp->rktp_fetch_state]);
-        rd_kafka_toppar_offset_request(rktp, rktp->rktp_query_pos, 0);
+        /* Only a lookup still waiting to be sent is armed by the timer. */
+        if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
+                rd_kafka_toppar_offset_request(rktp, rktp->rktp_query_pos, 0);
         rd_kafka_toppar_unlock(rktp);
 }
 
@@ -1539,6 +1700,44 @@ void rd_kafka_offset_store_init(rd_kafka_toppar_t *rktp) {
         }
 
         rktp->rktp_flags |= RD_KAFKA_TOPPAR_F_OFFSET_STORE;
+}
+
+
+/**
+ * @brief Book application progress for a record op passed to the
+ *        application: its offset + 1 and leader epoch become the partition's
+ *        application position (and stored offset with auto-store).
+ *
+ * The single progress check for every consumer path: only a successful
+ * record (or consumed control record) fetched at the partition's current
+ * applied op version counts. Error notices, EOF and records taken before a
+ * Seek, start, stop or Pause applied are not progress of the current
+ * position. The check and the write share the partition lock.
+ *
+ * @param monotone Only advance (batch aggregation), never move back.
+ *
+ * @locks rktp_lock MUST NOT be held
+ */
+void rd_kafka_fetch_op_app_progress(rd_kafka_t *rk,
+                                    rd_kafka_op_t *rko,
+                                    rd_bool_t monotone) {
+        rd_kafka_toppar_t *rktp = rko->rko_rktp;
+        rd_kafka_fetch_pos_t pos;
+
+        if (unlikely(!rktp || rko->rko_type != RD_KAFKA_OP_FETCH ||
+                     rko->rko_err))
+                return;
+
+        pos = RD_KAFKA_FETCH_POS(
+            rko->rko_u.fetch.rkm.rkm_rkmessage.offset + 1,
+            rko->rko_u.fetch.rkm.rkm_u.consumer.leader_epoch);
+
+        rd_kafka_toppar_lock(rktp);
+        if (rko->rko_version >= rktp->rktp_op_version &&
+            (!monotone || rd_kafka_fetch_pos_cmp(&pos, &rktp->rktp_app_pos) > 0))
+                rd_kafka_update_app_pos(rk ? rk : rktp->rktp_rkt->rkt_rk, rktp,
+                                        pos, RD_DONT_LOCK);
+        rd_kafka_toppar_unlock(rktp);
 }
 
 

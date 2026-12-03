@@ -267,6 +267,15 @@ int rd_kafka_sasl_client_new(rd_kafka_transport_t *rktrans,
                                       hostname, sizeof(hostname));
         rd_kafka_broker_unlock(rktrans->rktrans_rkb);
 
+        if (rk->rk_conf.runtime_sasl_admit_cb &&
+            rk->rk_conf.runtime_sasl_admit_cb(hostname, rk->rk_conf.opaque)) {
+                rd_snprintf(errstr, errstr_size, "Caller refused SASL authentication");
+                return -1;
+        }
+
+        if ((t = strchr(hostname, ':')))
+                *t = '\0'; /* remove ":port" */
+
         rd_rkb_dbg(rkb, SECURITY, "SASL",
                    "Initializing SASL client: service name %s, "
                    "hostname %s, mechanisms %s, provider %s",
@@ -367,6 +376,68 @@ rd_bool_t rd_kafka_sasl_ready(rd_kafka_t *rk) {
 }
 
 
+/* Every SASL mechanism is a caller-owned exchange, independent of the native
+ * engines and of Cyrus/SSPI system caches, keytabs and KDC networking.
+ * librdkafka frames each token and schedules reauthentication. */
+struct runtime_sasl_state { void *exchange; int complete; };
+static int runtime_sasl_step(rd_kafka_transport_t *transport, int start,
+                            const void *input, size_t len,
+                            char *errstr, size_t errstr_size) {
+    rd_kafka_t *rk = transport->rktrans_rkb->rkb_rk;
+    struct runtime_sasl_state *state = transport->rktrans_sasl.state;
+    unsigned char *output;
+    size_t output_len = 0, i;
+    int result, finished;
+    if (len > 65536) goto fail;
+    if (!start && state->complete) {
+        if (len) goto fail;
+        rd_kafka_sasl_auth_done(transport);
+        return 0;
+    }
+    output = rd_malloc(65536);
+    result = rk->rk_conf.runtime_sasl_cb(start ? 0 : 1,
+        transport->rktrans_rkb->rkb_nodename, input, len, &state->exchange,
+        output, 65536, &output_len, &state->complete, rk->rk_conf.opaque);
+    /* The peer's final message (SCRAM's server-final) can complete the
+     * exchange with nothing left to say: the broker already reported success,
+     * so another SaslAuthenticate would be out of state. */
+    finished = !result && !start && state->complete && !output_len;
+    if (!result && !finished && output_len <= 65536)
+        result = rd_kafka_sasl_send(transport, output, (int)output_len, errstr, errstr_size);
+    else if (!finished) result = -1;
+    for (i=0; i<65536; i++) ((volatile unsigned char *)output)[i]=0;
+    rd_free(output);
+    if (result) goto fail;
+    transport->rktrans_sasl.complete = state->complete;
+    if (finished)
+        rd_kafka_sasl_auth_done(transport);
+    return 0;
+fail:
+    rd_snprintf(errstr, errstr_size, "Caller-owned SASL exchange failed");
+    return -1;
+}
+static int runtime_sasl_new(rd_kafka_transport_t *transport, const char *hostname,
+                            char *errstr, size_t errstr_size) {
+    transport->rktrans_sasl.state = rd_calloc(1, sizeof(struct runtime_sasl_state));
+    return runtime_sasl_step(transport, 1, NULL, 0, errstr, errstr_size);
+}
+static int runtime_sasl_recv(rd_kafka_transport_t *transport, const void *input,
+                             size_t len, char *errstr, size_t errstr_size) {
+    return runtime_sasl_step(transport, 0, input, len, errstr, errstr_size);
+}
+static void runtime_sasl_close(rd_kafka_transport_t *transport) {
+    struct runtime_sasl_state *state = transport->rktrans_sasl.state;
+    rd_kafka_t *rk = transport->rktrans_rkb->rkb_rk;
+    if (!state) return;
+    rk->rk_conf.runtime_sasl_cb(2, NULL, NULL, 0, &state->exchange, NULL, 0, NULL, NULL, rk->rk_conf.opaque);
+    rd_free(state);
+    transport->rktrans_sasl.state = NULL;
+}
+static const struct rd_kafka_sasl_provider runtime_sasl_provider = {
+    .name="Caller-owned SASL", .client_new=runtime_sasl_new,
+    .recv=runtime_sasl_recv, .close=runtime_sasl_close
+};
+
 /**
  * @brief Select SASL provider for configured mechanism (singularis)
  * @returns 0 on success or -1 on failure.
@@ -374,66 +445,18 @@ rd_bool_t rd_kafka_sasl_ready(rd_kafka_t *rk) {
 int rd_kafka_sasl_select_provider(rd_kafka_t *rk,
                                   char *errstr,
                                   size_t errstr_size) {
-        const struct rd_kafka_sasl_provider *provider = NULL;
+        const struct rd_kafka_sasl_provider *provider;
 
-        if (!strcmp(rk->rk_conf.sasl.mechanisms, "GSSAPI")) {
-                /* GSSAPI / Kerberos */
-#ifdef _WIN32
-                provider = &rd_kafka_sasl_win32_provider;
-#elif WITH_SASL_CYRUS
-                provider = &rd_kafka_sasl_cyrus_provider;
-#endif
-
-        } else if (!strcmp(rk->rk_conf.sasl.mechanisms, "PLAIN")) {
-                /* SASL PLAIN */
-                provider = &rd_kafka_sasl_plain_provider;
-
-        } else if (!strncmp(rk->rk_conf.sasl.mechanisms, "SCRAM-SHA-",
-                            strlen("SCRAM-SHA-"))) {
-                /* SASL SCRAM */
-#if WITH_SASL_SCRAM
-                provider = &rd_kafka_sasl_scram_provider;
-#endif
-
-        } else if (!strcmp(rk->rk_conf.sasl.mechanisms, "OAUTHBEARER")) {
-                /* SASL OAUTHBEARER */
-#if WITH_SASL_OAUTHBEARER
-                provider = &rd_kafka_sasl_oauthbearer_provider;
-#endif
-        } else {
-                /* Unsupported mechanism */
+        /* The embedding application owns every SASL mechanism: native
+         * PLAIN, SCRAM, OAUTHBEARER, Cyrus and SSPI engines are unreachable,
+         * so peer-controlled challenges never reach their stack buffers and
+         * no locally derived proof reaches an error string. */
+        if (!rk->rk_conf.runtime_sasl_cb) {
                 rd_snprintf(errstr, errstr_size,
-                            "Unsupported SASL mechanism: %s",
-                            rk->rk_conf.sasl.mechanisms);
+                            "SASL requires a caller-owned exchange");
                 return -1;
         }
-
-        if (!provider) {
-                rd_snprintf(errstr, errstr_size,
-                            "No provider for SASL mechanism %s"
-                            ": recompile librdkafka with "
-#ifndef _WIN32
-                            "libsasl2 or "
-#endif
-                            "openssl support. "
-                            "Current build options:"
-                            " PLAIN"
-#ifdef _WIN32
-                            " WindowsSSPI(GSSAPI)"
-#endif
-#if WITH_SASL_CYRUS
-                            " SASL_CYRUS"
-#endif
-#if WITH_SASL_SCRAM
-                            " SASL_SCRAM"
-#endif
-#if WITH_SASL_OAUTHBEARER
-                            " OAUTHBEARER"
-#endif
-                            ,
-                            rk->rk_conf.sasl.mechanisms);
-                return -1;
-        }
+        provider = &runtime_sasl_provider;
 
         rd_kafka_dbg(rk, SECURITY, "SASL",
                      "Selected provider %s for SASL mechanism %s",

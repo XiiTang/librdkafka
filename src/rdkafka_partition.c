@@ -38,9 +38,13 @@
 
 #include "rdunittest.h"
 
-const char *rd_kafka_fetch_states[] = {"none",        "stopping",
-                                       "stopped",     "offset-query",
-                                       "offset-wait", "validate-epoch-wait",
+const char *rd_kafka_fetch_states[] = {"none",
+                                       "stopping",
+                                       "stopped",
+                                       "reset-error",
+                                       "offset-query",
+                                       "offset-wait",
+                                       "validate-epoch-wait",
                                        "active"};
 
 
@@ -195,13 +199,30 @@ static void rd_kafka_toppar_consumer_lag_tmr_cb(rd_kafka_timers_t *rkts,
  * @locks_required rd_kafka_toppar_lock() must be held.
  * @locality Toppar handler thread
  */
-void rd_kafka_toppar_op_version_bump(rd_kafka_toppar_t *rktp, int32_t version) {
+static void rd_kafka_toppar_op_version_bump(
+    rd_kafka_toppar_t *rktp,
+    int32_t version,
+    struct rd_kafka_op_head_s *removed) {
         rd_kafka_op_t *rko;
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        rd_kafka_q_t *recordq = rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
 
         if (RD_KAFKA_IS_SHARE_CONSUMER(rktp->rktp_rkt->rkt_rk))
                 return;
 
         rktp->rktp_op_version = version;
+        if (recordq) {
+                rd_kafka_q_lock(source);
+                if (source->rkq_fwdq == recordq)
+                        rd_kafka_q_extract_toppar(recordq, rktp, version,
+                                                   RD_KAFKA_Q_EXTRACT_OUTDATED,
+                                                   removed);
+                rd_kafka_q_unlock(source);
+                /* Event polling checks versions on dequeue. A barrier op is
+                 * only needed by readers accumulating a native batch. */
+                return;
+        }
+
         rko                   = rd_kafka_op_new(RD_KAFKA_OP_BARRIER);
         rko->rko_version      = version;
         rko->rko_prio         = RD_KAFKA_PRIO_FLASH;
@@ -211,7 +232,170 @@ void rd_kafka_toppar_op_version_bump(rd_kafka_toppar_t *rktp, int32_t version) {
 
 
 /**
- * Add new partition to topic.
+ * @brief The one check that a Fetch reply still belongs to the partition's
+ *        current position: the request's partition handle and applied op
+ *        version, the handling broker, the request selected for that route
+ *        (a later request on the same route, or a migration, replaces it)
+ *        and no assignment-owned stop outstanding.
+ *
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+rd_bool_t rd_kafka_toppar_fetch_current(const rd_kafka_toppar_t *rktp,
+                                        const struct rd_kafka_toppar_ver *tver,
+                                        const rd_kafka_broker_t *broker,
+                                        const rd_kafka_buf_t *request) {
+        return tver->rktp == rktp &&
+               tver->version == rktp->rktp_op_version &&
+               rktp->rktp_broker == broker &&
+               rktp->rktp_fetch_request == request && !rktp->rktp_wait_stop;
+}
+
+
+/* Final Fetch handoff for records and Fetch notices, on the stock fetch
+ * queue and the opt-in record queue alike: the decoder staged them and its
+ * position, and only a reply still current
+ * (rd_kafka_toppar_fetch_current()) publishes them and installs the cursor.
+ * While a stop is outstanding a replacement assignment may already have
+ * attached its route. The issued version remains a dequeue check because an
+ * issued Seek can be applied later. */
+void rd_kafka_toppar_fetch_publish(const struct rd_kafka_toppar_ver *tver,
+                                   rd_kafka_broker_t *broker,
+                                   const rd_kafka_buf_t *request,
+                                   rd_kafka_q_t *batch,
+                                   const rd_kafka_fetch_pos_t *position) {
+        rd_kafka_toppar_t *rktp = tver->rktp;
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        rd_kafka_q_t *recordq = rktp->rktp_rkt->rkt_rk->rk_consumer.recordq;
+
+        rd_kafka_toppar_lock(rktp);
+        if (rd_kafka_toppar_fetch_current(rktp, tver, broker, request)) {
+                if (!recordq) {
+                        if (rd_kafka_q_concat(source, batch) != -1 && position)
+                                rktp->rktp_offsets.fetch_pos = *position;
+                } else {
+                        rd_kafka_q_lock(source);
+                        if (source->rkq_fwdq == recordq) {
+                                rd_kafka_q_lock(recordq);
+                                if (rd_kafka_q_ready(recordq) &&
+                                    rd_kafka_q_concat0(recordq, batch, 0) !=
+                                        -1 &&
+                                    position)
+                                        rktp->rktp_offsets.fetch_pos =
+                                            *position;
+                                rd_kafka_q_unlock(recordq);
+                        }
+                        rd_kafka_q_unlock(source);
+                }
+        }
+        rd_kafka_toppar_unlock(rktp);
+}
+
+
+void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed) {
+        rd_kafka_op_t *rko;
+        while ((rko = TAILQ_FIRST(removed))) {
+                TAILQ_REMOVE(removed, rko, rko_link);
+                rd_kafka_op_destroy(rko);
+        }
+}
+
+
+/**
+ * @brief Retire this partition's queued terminal reset notices from the
+ *        queue its fetch queue currently delivers to (stock forwarding or
+ *        the shared record route). An accepted start, stop or Seek
+ *        supersedes the terminal state they report. Notices a reader already
+ *        took, or that an earlier route holds, stay observations.
+ *
+ * Producers of these notices hold the partition lock, so none can be added
+ * while this runs.
+ *
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+static void
+rd_kafka_toppar_retire_terminal_notices(rd_kafka_toppar_t *rktp,
+                                        struct rd_kafka_op_head_s *removed) {
+        rd_kafka_q_t *dest = rd_kafka_q_keep(rktp->rktp_fetchq);
+        rd_kafka_q_t *next;
+
+        while ((next = rd_kafka_q_fwd_get(dest, 1 /*lock*/))) {
+                rd_kafka_q_destroy(dest);
+                dest = next;
+        }
+        rd_kafka_q_extract_toppar(dest, rktp, 0, RD_KAFKA_Q_EXTRACT_TERMINAL,
+                                  removed);
+        rd_kafka_q_destroy(dest);
+}
+
+
+/* Assignment removal also runs for partitions that never started fetching.
+ * The source lock serializes singleton publication with extraction and unlink.
+ * A started partition awaiting stop cannot publish through a replacement route.
+ */
+void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp) {
+        rd_kafka_q_t *source = rktp->rktp_fetchq;
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
+        rd_kafka_q_lock(source);
+        if (source->rkq_fwdq) {
+                rd_kafka_q_extract_toppar(source->rkq_fwdq, rktp, 0,
+                                           RD_KAFKA_Q_EXTRACT_ALL, &removed);
+                rd_kafka_q_fwd_set0(source, NULL, 0, 0);
+        }
+        rd_kafka_q_unlock(source);
+
+        rd_kafka_toppar_destroy_retired(&removed);
+}
+
+
+/**
+ * @brief Admits \p cnt new partition handles (UA handles included) under
+ *        partition.population.max before they are allocated. Every caller of
+ *        rd_kafka_toppar_new() admits the handles it creates here first; each
+ *        handle releases its place in rd_kafka_toppar_destroy_final().
+ *
+ * @returns ERR__PARTITION_POPULATION, with the fatal error raised and
+ *          nothing admitted, if the handles held and \p cnt exceed the limit.
+ *
+ * @locks rd_kafka_wrlock(rk) MUST be held: it serialises admissions.
+ */
+rd_kafka_resp_err_t rd_kafka_partition_population_admit(rd_kafka_t *rk,
+                                                        int32_t cnt,
+                                                        const char *what) {
+        int32_t max  = rk->rk_conf.partition_population_max;
+        int32_t held = rd_atomic32_get(&rk->rk_partition_cnt);
+
+        if (cnt <= 0)
+                return RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        if (max > 0 && (int64_t)held + cnt > max) {
+                rd_kafka_set_fatal_error0(
+                    rk, RD_DONT_LOCK, RD_KAFKA_RESP_ERR__PARTITION_POPULATION,
+                    "%s needs %" PRId32 " partition handles with %" PRId32
+                    " held: exceeds partition.population.max %" PRId32,
+                    what, cnt, held, max);
+                return RD_KAFKA_RESP_ERR__PARTITION_POPULATION;
+        }
+
+        rd_atomic32_add(&rk->rk_partition_cnt, cnt);
+        return RD_KAFKA_RESP_ERR_NO_ERROR;
+}
+
+/**
+ * @brief Returns \p cnt admitted places: of destroyed handles, or of
+ *        admitted handles that were not created.
+ *
+ * @locks none
+ */
+void rd_kafka_partition_population_release(rd_kafka_t *rk, int32_t cnt) {
+        if (cnt > 0)
+                rd_atomic32_sub(&rk->rk_partition_cnt, cnt);
+}
+
+
+/**
+ * Add new partition to topic. The caller has admitted it with
+ * rd_kafka_partition_population_admit().
  *
  * Locks: rd_kafka_topic_wrlock() must be held.
  * Locks: rd_kafka_wrlock() must be held.
@@ -260,6 +444,9 @@ rd_kafka_toppar_t *rd_kafka_toppar_new0(rd_kafka_topic_t *rkt,
 
         rd_refcnt_init(&rktp->rktp_refcnt, 0);
         rktp->rktp_fetchq          = rd_kafka_consume_q_new(rkt->rkt_rk);
+        if (rkt->rkt_rk->rk_type == RD_KAFKA_CONSUMER &&
+            rkt->rkt_rk->rk_consumer.recordq)
+                rktp->rktp_fetchq->rkq_flags |= RD_KAFKA_Q_F_RECORD_SOURCE;
         rktp->rktp_ops             = rd_kafka_q_new(rkt->rkt_rk);
         rktp->rktp_ops->rkq_serve  = rd_kafka_toppar_op_serve;
         rktp->rktp_ops->rkq_opaque = rktp;
@@ -332,6 +519,7 @@ static void rd_kafka_toppar_remove(rd_kafka_toppar_t *rktp) {
  * Final destructor for partition.
  */
 void rd_kafka_toppar_destroy_final(rd_kafka_toppar_t *rktp) {
+        rd_kafka_t *rk = rktp->rktp_rkt->rkt_rk;
 
         rd_kafka_toppar_remove(rktp);
 
@@ -361,6 +549,7 @@ void rd_kafka_toppar_destroy_final(rd_kafka_toppar_t *rktp) {
 
         rd_free(rktp->rktp_stored_metadata);
         rd_free(rktp);
+        rd_kafka_partition_population_release(rk, 1);
 }
 
 
@@ -382,6 +571,11 @@ void rd_kafka_toppar_set_fetch_state(rd_kafka_toppar_t *rktp, int fetch_state) {
             rd_kafka_fetch_states[fetch_state]);
 
         rktp->rktp_fetch_state = fetch_state;
+
+        /* The start lookup resolved or stopped. */
+        if (fetch_state != RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY &&
+            fetch_state != RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         if (fetch_state == RD_KAFKA_TOPPAR_FETCH_ACTIVE) {
                 rktp->rktp_ts_fetch_backoff = 0;
@@ -440,6 +634,10 @@ rd_kafka_toppar_t *rd_kafka_toppar_get0(const char *func,
  * Same as rd_kafka_toppar_get() but no need for locking and
  * looks up the topic first.
  *
+ * @returns NULL if the topic is unknown and \p create_on_miss is false, or if
+ *          a handle it would create is refused (see
+ *          rd_kafka_partition_population_admit()).
+ *
  * Locality: any
  * Locks: none
  */
@@ -461,19 +659,19 @@ rd_kafka_toppar_t *rd_kafka_toppar_get2(rd_kafka_t *rk,
                 }
                 rkt = rd_kafka_topic_new0(rk, topic, NULL, NULL, 0 /*no-lock*/);
                 if (!rkt) {
-                        rd_kafka_wrunlock(rk);
                         rd_kafka_log(rk, LOG_ERR, "TOPIC",
                                      "Failed to create local topic \"%s\": %s",
-                                     topic, rd_strerror(errno));
+                                     topic,
+                                     rd_kafka_err2str(rd_kafka_last_error()));
+                        rd_kafka_wrunlock(rk);
                         return NULL;
                 }
         }
 
-        rd_kafka_wrunlock(rk);
-
         rd_kafka_topic_wrlock(rkt);
         rktp = rd_kafka_toppar_desired_add(rkt, partition);
         rd_kafka_topic_wrunlock(rkt);
+        rd_kafka_wrunlock(rk);
 
         rd_kafka_topic_destroy0(rkt);
 
@@ -706,7 +904,10 @@ void rd_kafka_toppar_desired_add0(rd_kafka_toppar_t *rktp) {
  * Adds 'partition' as a desired partition to topic 'rkt', or updates
  * an existing partition to be desired.
  *
- * Locks: rd_kafka_topic_wrlock() must be held.
+ * @returns NULL if the partition handle it would create is refused by
+ *          rd_kafka_partition_population_admit().
+ *
+ * Locks: rd_kafka_wrlock() and rd_kafka_topic_wrlock() must be held.
  */
 rd_kafka_toppar_t *rd_kafka_toppar_desired_add(rd_kafka_topic_t *rkt,
                                                int32_t partition) {
@@ -717,8 +918,12 @@ rd_kafka_toppar_t *rd_kafka_toppar_desired_add(rd_kafka_topic_t *rkt,
         if (!rktp)
                 rktp = rd_kafka_toppar_desired_get(rkt, partition);
 
-        if (!rktp)
+        if (!rktp) {
+                if (rd_kafka_partition_population_admit(rkt->rkt_rk, 1,
+                                                        "Desired partition"))
+                        return NULL;
                 rktp = rd_kafka_toppar_new(rkt, partition);
+        }
 
         rd_kafka_toppar_lock(rktp);
         rd_kafka_toppar_desired_add0(rktp);
@@ -1187,6 +1392,23 @@ static void rd_kafka_toppar_broker_migrate(rd_kafka_toppar_t *rktp,
                 rd_kafka_broker_destroy(rktp->rktp_next_broker);
         rktp->rktp_next_broker = new_rkb;
 
+        /* The old route's Fetch request no longer selects this partition,
+         * also if the same broker serves it again later; a definitive reset
+         * it deferred is discarded at application. */
+        rktp->rktp_fetch_request       = NULL;
+        rktp->rktp_fetch_reset_version = 0;
+        /* A lookup armed on the old leader is replaced below. */
+        rktp->rktp_offset_lookup = NULL;
+        /* A validation sent to another broker no longer applies; the
+         * leader update that migrates validates again. One already sent
+         * to the new broker stays selected: a repeated delegation to the
+         * same broker while the migration is under way must not send a
+         * second OffsetForLeaderEpoch. */
+        if (rktp->rktp_validation_request &&
+            !rd_kafka_offset_validation_sent_to(
+                rktp->rktp_validation_request, new_rkb))
+                rktp->rktp_validation_request = NULL;
+
         /* If next_broker is set it means there is already an async
          * migration op going on and we should not send a new one
          * but simply change the next_broker (which we did above). */
@@ -1417,28 +1639,8 @@ void rd_kafka_toppar_next_offset_handle(rd_kafka_toppar_t *rktp,
                 return;
         }
 
-        /* Adjust by TAIL count if, if wanted */
-        if (rktp->rktp_query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE) {
-                int64_t orig_offset = next_pos.offset;
-                int64_t tail_cnt    = llabs(rktp->rktp_query_pos.offset -
-                                            RD_KAFKA_OFFSET_TAIL_BASE);
-
-                if (tail_cnt > next_pos.offset)
-                        next_pos.offset = 0;
-                else
-                        next_pos.offset -= tail_cnt;
-
-                rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
-                             "OffsetReply for topic %s [%" PRId32
-                             "]: "
-                             "offset %" PRId64
-                             ": adjusting for "
-                             "OFFSET_TAIL(%" PRId64 "): effective %s",
-                             rktp->rktp_rkt->rkt_topic->str,
-                             rktp->rktp_partition, orig_offset, tail_cnt,
-                             rd_kafka_fetch_pos2str(next_pos));
-        }
-
+        /* A concrete position is absolute: a Tail selector was settled by
+         * its own ListOffsets reply (rd_kafka_toppar_handle_Offset()). */
         rd_kafka_toppar_set_next_fetch_position(rktp, next_pos);
 
         rd_kafka_toppar_set_fetch_state(rktp, RD_KAFKA_TOPPAR_FETCH_ACTIVE);
@@ -1447,12 +1649,52 @@ void rd_kafka_toppar_next_offset_handle(rd_kafka_toppar_t *rktp,
 
 
 /**
+ * @brief Request context of a partition's start lookup (logical ListOffsets
+ *        or legacy broker Stored OffsetFetch): its identity as the
+ *        partition's selected lookup (rktp_offset_lookup), the applied op
+ *        version and the original selector it was armed for. Native
+ *        in-buffer retries keep it; a newly armed lookup replaces it.
+ */
+typedef struct rd_kafka_toppar_lookup_s {
+        rd_kafka_toppar_t *rktp;        /**< Refcounted */
+        int32_t version;                /**< Applied op version */
+        rd_kafka_fetch_pos_t query_pos; /**< Original selector */
+} rd_kafka_toppar_lookup_t;
+
+static void rd_kafka_toppar_lookup_destroy(rd_kafka_toppar_lookup_t *lookup) {
+        rd_kafka_toppar_destroy(lookup->rktp);
+        rd_free(lookup);
+}
+
+void rd_kafka_toppar_lookup_release(void *lookup) {
+        rd_kafka_toppar_lookup_destroy(lookup);
+}
+
+/**
+ * @brief Arm a new start lookup for \p query_pos: it replaces any earlier
+ *        one before it is submitted, also on the same broker.
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+static rd_kafka_toppar_lookup_t *
+rd_kafka_toppar_lookup_new(rd_kafka_toppar_t *rktp,
+                           rd_kafka_fetch_pos_t query_pos) {
+        rd_kafka_toppar_lookup_t *lookup = rd_calloc(1, sizeof(*lookup));
+        lookup->rktp                     = rd_kafka_toppar_keep(rktp);
+        lookup->version                  = rktp->rktp_op_version;
+        lookup->query_pos                = query_pos;
+        rktp->rktp_offset_lookup         = lookup;
+        return lookup;
+}
+
+
+/**
  * Fetch committed offset for a single partition. (simple consumer)
  *
  * Locality: toppar thread
  */
 void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
-                                  rd_kafka_replyq_t replyq) {
+                                  rd_kafka_replyq_t replyq,
+                                  void *lookup) {
         rd_kafka_t *rk = rktp->rktp_rkt->rkt_rk;
         rd_kafka_topic_partition_list_t *part;
         rd_kafka_op_t *rko;
@@ -1477,6 +1719,7 @@ void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
         rko->rko_u.offset_fetch.require_stable_offsets =
             rk->rk_conf.isolation_level == RD_KAFKA_READ_COMMITTED;
         rko->rko_u.offset_fetch.do_free = 1;
+        rko->rko_u.offset_fetch.lookup  = lookup;
 
         rd_kafka_q_enq(rktp->rktp_cgrp->rkcg_ops, rko);
 }
@@ -1484,8 +1727,29 @@ void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
 
 
 /**
+ * @returns true if \p lookup is still the partition's selected logical
+ *          lookup for its applied position, answered by its leader.
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+static rd_bool_t
+rd_kafka_toppar_lookup_current(const rd_kafka_toppar_lookup_t *lookup,
+                               const rd_kafka_broker_t *rkb) {
+        const rd_kafka_toppar_t *rktp = lookup->rktp;
+        return rktp->rktp_offset_lookup == lookup &&
+               lookup->version == rktp->rktp_op_version &&
+               rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT &&
+               rktp->rktp_leader == rkb;
+}
+
+/**
  * Toppar based OffsetResponse handling.
  * This is used for finding the next offset to Fetch.
+ *
+ * A reply for a lookup the partition no longer selects (a Seek, start,
+ * stop, Pause/Resume or migration replaced it, possibly by a new lookup
+ * at the same version and broker) only releases its own context: it
+ * cannot retry, refresh, reset or install a position. The transition that
+ * still needs a lookup has re-armed it.
  *
  * Locality: toppar handler thread
  */
@@ -1495,37 +1759,42 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                                           rd_kafka_buf_t *rkbuf,
                                           rd_kafka_buf_t *request,
                                           void *opaque) {
-        rd_kafka_toppar_t *rktp = opaque;
+        rd_kafka_toppar_lookup_t *lookup = opaque;
+        rd_kafka_toppar_t *rktp          = lookup->rktp;
         rd_kafka_topic_partition_list_t *offsets;
         rd_kafka_topic_partition_t *rktpar;
+        rd_kafka_fetch_pos_t pos;
         int actions = 0;
+        rd_bool_t current;
+
+        if (err == RD_KAFKA_RESP_ERR__DESTROY) {
+                rd_kafka_toppar_lookup_destroy(lookup);
+                return;
+        }
 
         rd_kafka_toppar_lock(rktp);
-        /* Drop reply from previous partition leader */
-        if (err != RD_KAFKA_RESP_ERR__DESTROY && rktp->rktp_leader != rkb)
-                err = RD_KAFKA_RESP_ERR__OUTDATED;
+        current = rd_kafka_toppar_lookup_current(lookup, rkb);
         rd_kafka_toppar_unlock(rktp);
-
-        offsets = rd_kafka_topic_partition_list_new(1);
 
         rd_rkb_dbg(rkb, TOPIC, "OFFSET",
                    "Offset reply for "
-                   "topic %.*s [%" PRId32 "] (v%d vs v%d)",
+                   "topic %.*s [%" PRId32 "] (v%d vs v%d)%s",
                    RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
-                   rktp->rktp_partition, request->rkbuf_replyq.version,
-                   rktp->rktp_op_version);
+                   rktp->rktp_partition, lookup->version,
+                   rktp->rktp_op_version,
+                   current ? "" : ": replaced lookup, ignored");
 
-        rd_dassert(request->rkbuf_replyq.version > 0);
-        if (err != RD_KAFKA_RESP_ERR__DESTROY &&
-            rd_kafka_buf_version_outdated(request, rktp->rktp_op_version)) {
-                /* Outdated request response, ignore. */
-                err = RD_KAFKA_RESP_ERR__OUTDATED;
+        if (!current) {
+                rd_kafka_toppar_lookup_destroy(lookup);
+                return;
         }
 
-        /* Parse and return Offset */
-        if (err != RD_KAFKA_RESP_ERR__OUTDATED)
-                err = rd_kafka_handle_ListOffsets(rk, rkb, err, rkbuf, request,
-                                                  offsets, &actions);
+        offsets = rd_kafka_topic_partition_list_new(1);
+
+        /* Parse and return Offset. Its retry and Metadata refresh act for
+         * the current lookup only. */
+        err = rd_kafka_handle_ListOffsets(rk, rkb, err, rkbuf, request,
+                                          offsets, &actions);
 
         if (!err && !(rktpar = rd_kafka_topic_partition_list_find(
                           offsets, rktp->rktp_rkt->rkt_topic->str,
@@ -1546,26 +1815,17 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
 
                 rd_kafka_topic_partition_list_destroy(offsets);
 
-                if (err == RD_KAFKA_RESP_ERR__DESTROY ||
-                    err == RD_KAFKA_RESP_ERR__OUTDATED) {
-                        /* Termination or outdated, quick cleanup. */
-
-                        if (err == RD_KAFKA_RESP_ERR__OUTDATED) {
-                                rd_kafka_toppar_lock(rktp);
-                                rd_kafka_toppar_offset_retry(
-                                    rktp, 500, "outdated offset response");
-                                rd_kafka_toppar_unlock(rktp);
-                        }
-
-                        /* from request.opaque */
-                        rd_kafka_toppar_destroy(rktp);
-                        return;
-
-                } else if (err == RD_KAFKA_RESP_ERR__IN_PROGRESS)
-                        return; /* Retry in progress */
-
+                if (err == RD_KAFKA_RESP_ERR__IN_PROGRESS)
+                        return; /* Retry in progress, keeping the context */
 
                 rd_kafka_toppar_lock(rktp);
+                if (!rd_kafka_toppar_lookup_current(lookup, rkb)) {
+                        rd_kafka_toppar_unlock(rktp);
+                        rd_kafka_toppar_lookup_destroy(lookup);
+                        return;
+                }
+                /* Settle the selection before acting on it. */
+                rktp->rktp_offset_lookup = NULL;
 
                 if (!(actions & (RD_KAFKA_ERR_ACTION_RETRY |
                                  RD_KAFKA_ERR_ACTION_REFRESH))) {
@@ -1576,17 +1836,59 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                                               rktp->rktp_query_pos, err,
                                               "failed to query logical offset");
 
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, rkb->rkb_nodeid, err, 0, NULL,
-                            rktp,
-                            (rktp->rktp_query_pos.offset <=
-                                     RD_KAFKA_OFFSET_TAIL_BASE
-                                 ? rktp->rktp_query_pos.offset -
-                                       RD_KAFKA_OFFSET_TAIL_BASE
-                                 : rktp->rktp_query_pos.offset),
-                            "Failed to query logical offset %s: %s",
-                            rd_kafka_offset2str(rktp->rktp_query_pos.offset),
-                            rd_kafka_err2str(err));
+                        if (rktp->rktp_fetch_state ==
+                            RD_KAFKA_TOPPAR_FETCH_RESET_ERROR) {
+                                /* Second observation of the terminal
+                                 * reset: it shares that notice's
+                                 * lifetime. */
+                                rd_kafka_consumer_err_terminal(
+                                    rktp, rkb->rkb_nodeid, err,
+                                    (rktp->rktp_query_pos.offset <=
+                                             RD_KAFKA_OFFSET_TAIL_BASE
+                                         ? rktp->rktp_query_pos.offset -
+                                               RD_KAFKA_OFFSET_TAIL_BASE
+                                         : rktp->rktp_query_pos.offset),
+                                    "Failed to query logical offset %s: %s",
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        } else if (rktp->rktp_rkt->rkt_rk->rk_conf
+                                       .consumer_partition_conditions) {
+                                /* The reset either scheduled another
+                                 * lookup, which is read through
+                                 * rd_kafka_position_conditions(), or
+                                 * resolved the start: no notice is
+                                 * queued. A reset that ended fetching
+                                 * keeps its events below. */
+                                if (rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY ||
+                                    rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                                        rktp->rktp_offset_query_err = err;
+                                rd_kafka_dbg(
+                                    rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
+                                    "%.*s [%" PRId32
+                                    "]: failed to query logical offset "
+                                    "%s: %s",
+                                    RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                                    rktp->rktp_partition,
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        } else {
+                                rd_kafka_consumer_err(
+                                    rktp->rktp_fetchq, rkb->rkb_nodeid, err, 0,
+                                    NULL, rktp,
+                                    (rktp->rktp_query_pos.offset <=
+                                             RD_KAFKA_OFFSET_TAIL_BASE
+                                         ? rktp->rktp_query_pos.offset -
+                                               RD_KAFKA_OFFSET_TAIL_BASE
+                                         : rktp->rktp_query_pos.offset),
+                                    "Failed to query logical offset %s: %s",
+                                    rd_kafka_offset2str(
+                                        rktp->rktp_query_pos.offset),
+                                    rd_kafka_err2str(err));
+                        }
 
                 } else {
                         /* Temporary error. Schedule retry. */
@@ -1599,36 +1901,59 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
                             rd_kafka_err2str(err));
 
                         rd_kafka_toppar_offset_retry(rktp, 500, tmp);
+                        if (rktp->rktp_rkt->rkt_rk->rk_conf
+                                .consumer_partition_conditions)
+                                rktp->rktp_offset_query_err = err;
                 }
 
                 rd_kafka_toppar_unlock(rktp);
 
-                rd_kafka_toppar_destroy(rktp); /* from request.opaque */
+                rd_kafka_toppar_lookup_destroy(lookup);
                 return;
         }
 
 
         rd_kafka_toppar_lock(rktp);
+        if (!rd_kafka_toppar_lookup_current(lookup, rkb)) {
+                rd_kafka_toppar_unlock(rktp);
+                rd_kafka_topic_partition_list_destroy(offsets);
+                rd_kafka_toppar_lookup_destroy(lookup);
+                return;
+        }
+        rktp->rktp_offset_lookup = NULL;
+
+        pos = RD_KAFKA_FETCH_POS(
+            rktpar->offset, rd_kafka_topic_partition_get_leader_epoch(rktpar));
+
+        /* The one place a Tail selector becomes a position: the broker's
+         * end offset less the requested count, at lookup time, floored at
+         * zero. Every other concrete position is absolute. */
+        if (lookup->query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE &&
+            pos.offset >= 0) {
+                int64_t tail_cnt = llabs(lookup->query_pos.offset -
+                                         RD_KAFKA_OFFSET_TAIL_BASE);
+                pos.offset       = tail_cnt > pos.offset ? 0
+                                                         : pos.offset - tail_cnt;
+        }
+
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "OFFSET",
                      "Offset %s request for %.*s [%" PRId32
                      "] "
-                     "returned offset %s (%" PRId64 ") leader epoch %" PRId32,
-                     rd_kafka_offset2str(rktp->rktp_query_pos.offset),
+                     "returned offset %s (%" PRId64 ") leader epoch %" PRId32
+                     ": start at %s",
+                     rd_kafka_offset2str(lookup->query_pos.offset),
                      RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
                      rktp->rktp_partition, rd_kafka_offset2str(rktpar->offset),
                      rktpar->offset,
-                     rd_kafka_topic_partition_get_leader_epoch(rktpar));
+                     rd_kafka_topic_partition_get_leader_epoch(rktpar),
+                     rd_kafka_fetch_pos2str(pos));
 
-
-        rd_kafka_toppar_next_offset_handle(
-            rktp, RD_KAFKA_FETCH_POS(
-                      rktpar->offset,
-                      rd_kafka_topic_partition_get_leader_epoch(rktpar)));
+        rd_kafka_toppar_next_offset_handle(rktp, pos);
         rd_kafka_toppar_unlock(rktp);
 
         rd_kafka_topic_partition_list_destroy(offsets);
 
-        rd_kafka_toppar_destroy(rktp); /* from request.opaque */
+        rd_kafka_toppar_lookup_destroy(lookup);
 }
 
 
@@ -1725,11 +2050,13 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                  */
                 rd_kafka_toppar_offset_fetch(
                     rktp,
-                    RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version));
+                    RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version),
+                    rd_kafka_toppar_lookup_new(rktp, query_pos));
 
         } else {
                 rd_kafka_topic_partition_list_t *offsets;
                 rd_kafka_topic_partition_t *rktpar;
+                rd_kafka_toppar_lookup_t *lookup;
 
                 /*
                  * Look up logical offset (end,beginning,tail,..)
@@ -1744,7 +2071,7 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                            rd_kafka_offset2str(query_pos.offset),
                            rktp->rktp_op_version);
 
-                rd_kafka_toppar_keep(rktp); /* refcnt for OffsetRequest opaque*/
+                lookup = rd_kafka_toppar_lookup_new(rktp, query_pos);
 
                 if (query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE)
                         query_pos.offset = RD_KAFKA_OFFSET_END;
@@ -1762,7 +2089,7 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                     RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version),
                     rd_kafka_toppar_handle_Offset,
                     -1, /* don't set an absolute timeout */
-                    rktp);
+                    lookup);
 
                 rd_kafka_topic_partition_list_destroy(offsets);
         }
@@ -1785,6 +2112,8 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
         rd_kafka_resp_err_t err = 0;
         int32_t version         = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
@@ -1802,7 +2131,10 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
                 goto err_reply;
         }
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+        rd_kafka_toppar_retire_terminal_notices(rktp, &removed);
+        /* A new start replaces the previous one. */
+        rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         if (rkcg) {
                 rd_kafka_assert(rktp->rktp_rkt->rkt_rk, !rktp->rktp_cgrp);
@@ -1840,6 +2172,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
 
         /* Signal back to caller thread that start has commenced, or err */
 err_reply:
+        rd_kafka_toppar_destroy_retired(&removed);
         if (rko_orig->rko_replyq.q) {
                 rd_kafka_op_t *rko;
 
@@ -1900,6 +2233,8 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                                 rd_kafka_op_t *rko_orig) {
         int32_t version = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
         rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
@@ -1908,15 +2243,19 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                      rktp->rktp_partition,
                      rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
 
         /* Abort pending offset lookups. */
         if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
                 rd_kafka_timer_stop(&rktp->rktp_rkt->rkt_rk->rk_timers,
                                     &rktp->rktp_offset_query_tmr, 1 /*lock*/);
 
-        /* Clear out the forwarding queue. */
-        rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
+        /* Retire terminal notices before a stock route is unlinked. */
+        rd_kafka_toppar_retire_terminal_notices(rktp, &removed);
+
+        /* The opt-in route belongs to the assignment. */
+        if (!rktp->rktp_rkt->rkt_rk->rk_consumer.recordq)
+                rd_kafka_q_fwd_set(rktp->rktp_fetchq, NULL);
 
         /* Assign the future replyq to propagate stop results. */
         rd_kafka_assert(rktp->rktp_rkt->rkt_rk, rktp->rktp_replyq.q == NULL);
@@ -1928,6 +2267,11 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
         /* Stop offset store (possibly async).
          * NOTE: will call .._stopped() if store finishes immediately,
          *       so no more operations after this call! */
+        if (!TAILQ_EMPTY(&removed)) {
+                rd_kafka_toppar_unlock(rktp);
+                rd_kafka_toppar_destroy_retired(&removed);
+                rd_kafka_toppar_lock(rktp);
+        }
         rd_kafka_offset_store_stop(rktp);
 
         rd_kafka_toppar_unlock(rktp);
@@ -1935,38 +2279,19 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
 
 
 /**
- * Update a toppars offset.
- * The toppar must have been previously FETCH_START:ed
+ * @brief The accepted Seek transition: apply \p version and install \p pos.
  *
- * Locality: toppar handler thread
+ * @locality toppar handler thread
+ * @locks_required rd_kafka_toppar_lock(rktp)
  */
-void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
-                          rd_kafka_fetch_pos_t pos,
-                          rd_kafka_op_t *rko_orig) {
-        rd_kafka_resp_err_t err = 0;
-        int32_t version         = rko_orig->rko_version;
-
-        rd_kafka_toppar_lock(rktp);
-
-        rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
-                     "Seek %.*s [%" PRId32 "] to %s in state %s (v%" PRId32 ")",
-                     RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
-                     rktp->rktp_partition, rd_kafka_fetch_pos2str(pos),
-                     rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
-
-
-        if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_STOPPING) {
-                err = RD_KAFKA_RESP_ERR__PREV_IN_PROGRESS;
-                goto err_reply;
-        } else if (!RD_KAFKA_TOPPAR_FETCH_IS_STARTED(rktp->rktp_fetch_state)) {
-                err = RD_KAFKA_RESP_ERR__STATE;
-                goto err_reply;
-        } else if (pos.offset == RD_KAFKA_OFFSET_STORED) {
-                err = RD_KAFKA_RESP_ERR__INVALID_ARG;
-                goto err_reply;
-        }
-
-        rd_kafka_toppar_op_version_bump(rktp, version);
+static void rd_kafka_toppar_seek0(rd_kafka_toppar_t *rktp,
+                                  rd_kafka_fetch_pos_t pos,
+                                  int32_t version,
+                                  struct rd_kafka_op_head_s *removed) {
+        rd_kafka_toppar_op_version_bump(rktp, version, removed);
+        rd_kafka_toppar_retire_terminal_notices(rktp, removed);
+        /* A seek replaces the start, also when it stays in OFFSET_QUERY. */
+        rktp->rktp_offset_query_err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
         /* Reset app offsets since seek()ing is analogue to a (re)assign(),
          * and we want to avoid using the current app offset on resume()
@@ -1988,10 +2313,81 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
                 rd_kafka_toppar_set_offset_validation_position(rktp, pos);
                 rd_kafka_offset_validate(rktp, "seek");
         }
+}
+
+
+/**
+ * @brief Apply a current leader-epoch truncation correction through the
+ *        Seek transition, without issuing a public Seek op.
+ *
+ * It takes the next issued version only if no later op has been issued:
+ * that op then owns what follows (a Seek, start or stop replaces the
+ * position; Pause/Resume re-arms the validation still needed).
+ *
+ * @returns true if the correction was applied.
+ *
+ * @locality toppar handler thread
+ * @locks_required rd_kafka_toppar_lock(rktp)
+ */
+rd_bool_t rd_kafka_toppar_seek_correction(rd_kafka_toppar_t *rktp,
+                                          rd_kafka_fetch_pos_t pos,
+                                          struct rd_kafka_op_head_s *removed) {
+        int32_t version = rktp->rktp_op_version + 1;
+
+        if (!rd_atomic32_cas(&rktp->rktp_version, rktp->rktp_op_version,
+                             version))
+                return rd_false;
+
+        rd_kafka_toppar_seek0(rktp, pos, version, removed);
+        return rd_true;
+}
+
+
+/**
+ * Update a toppars offset.
+ * The toppar must have been previously FETCH_START:ed
+ *
+ * Locality: toppar handler thread
+ */
+void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
+                          rd_kafka_fetch_pos_t pos,
+                          rd_kafka_op_t *rko_orig) {
+        rd_kafka_resp_err_t err = 0;
+        int32_t version         = rko_orig->rko_version;
+
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
+        rd_kafka_toppar_lock(rktp);
+
+        rd_kafka_dbg(rktp->rktp_rkt->rkt_rk, TOPIC, "FETCH",
+                     "Seek %.*s [%" PRId32 "] to %s in state %s (v%" PRId32 ")",
+                     RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                     rktp->rktp_partition, rd_kafka_fetch_pos2str(pos),
+                     rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
+
+
+        if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_STOPPING) {
+                err = RD_KAFKA_RESP_ERR__PREV_IN_PROGRESS;
+                goto err_reply;
+        } else if (rktp->rktp_fetch_state ==
+                   RD_KAFKA_TOPPAR_FETCH_RESET_ERROR) {
+                /* A terminal reset waits for this explicit position, unless
+                 * the assignment is already retiring the partition. */
+                if (rktp->rktp_wait_stop) {
+                        err = RD_KAFKA_RESP_ERR__STATE;
+                        goto err_reply;
+                }
+        } else if (!RD_KAFKA_TOPPAR_FETCH_IS_STARTED(rktp->rktp_fetch_state)) {
+                err = RD_KAFKA_RESP_ERR__STATE;
+                goto err_reply;
+        }
+
+        rd_kafka_toppar_seek0(rktp, pos, version, &removed);
 
         /* Signal back to caller thread that seek has commenced, or err */
 err_reply:
         rd_kafka_toppar_unlock(rktp);
+        rd_kafka_toppar_destroy_retired(&removed);
 
         if (rko_orig->rko_replyq.q) {
                 rd_kafka_op_t *rko;
@@ -2021,9 +2417,20 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
         int flag        = rko_orig->rko_u.pause.flag;
         int32_t version = rko_orig->rko_version;
 
+        struct rd_kafka_op_head_s removed = TAILQ_HEAD_INITIALIZER(removed);
+
         rd_kafka_toppar_lock(rktp);
 
-        rd_kafka_toppar_op_version_bump(rktp, version);
+        rd_kafka_toppar_op_version_bump(rktp, version, &removed);
+
+        /* The new version replaced a lookup or validation that is still
+         * needed for the unchanged position: arm it again. */
+        if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                rd_kafka_toppar_offset_request(rktp, rktp->rktp_query_pos, 0);
+        else if (rktp->rktp_fetch_state ==
+                 RD_KAFKA_TOPPAR_FETCH_VALIDATE_EPOCH_WAIT)
+                rd_kafka_offset_validate(rktp,
+                                         "pause/resume replaced validation");
 
         if (!pause && (rktp->rktp_flags & flag) != flag) {
                 rd_kafka_dbg(rk, TOPIC, "RESUME",
@@ -2035,6 +2442,7 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
                              (flag & RD_KAFKA_TOPPAR_F_APP_PAUSE ? "application"
                                                                  : "library"));
                 rd_kafka_toppar_unlock(rktp);
+                rd_kafka_toppar_destroy_retired(&removed);
                 return;
         }
 
@@ -2120,7 +2528,9 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
         }
         rd_kafka_toppar_unlock(rktp);
 
-        if (pause && rk->rk_type == RD_KAFKA_CONSUMER) {
+        rd_kafka_toppar_destroy_retired(&removed);
+        if (pause && rk->rk_type == RD_KAFKA_CONSUMER &&
+            !rk->rk_consumer.recordq) {
                 /* Flush partition's fetch queue */
                 rd_kafka_q_purge_toppar_version(rktp->rktp_fetchq, rktp,
                                                 rko_orig->rko_version);
@@ -2222,9 +2632,34 @@ static rd_kafka_op_res_t rd_kafka_toppar_op_serve(rd_kafka_t *rk,
                 rd_kafka_topic_partition_list_t *offsets =
                     rko->rko_u.offset_fetch.partitions;
                 rd_kafka_fetch_pos_t pos = {RD_KAFKA_OFFSET_INVALID, -1};
+                rd_kafka_toppar_lookup_t *lookup =
+                    rko->rko_u.offset_fetch.lookup;
+                rd_bool_t current;
 
                 rktp = rd_kafka_topic_partition_get_toppar(
                     rk, &offsets->elems[0], rd_true /*create-on-miss*/);
+
+                /* Only the partition's selected Stored lookup, for its
+                 * applied version, may start, retry or reset. */
+                rd_kafka_toppar_lock(rktp);
+                current = lookup && rktp->rktp_offset_lookup == lookup &&
+                          lookup->version == rktp->rktp_op_version &&
+                          rktp->rktp_fetch_state ==
+                              RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT;
+                if (current)
+                        rktp->rktp_offset_lookup = NULL;
+                rd_kafka_toppar_unlock(rktp);
+                if (!current) {
+                        rd_kafka_dbg(
+                            rk, TOPIC, "OFFSET",
+                            "%.*s [%" PRId32
+                            "]: ignoring OffsetFetch reply for a replaced "
+                            "Stored lookup",
+                            RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                            rktp->rktp_partition);
+                        rd_kafka_toppar_destroy(rktp); /* get_toppar() */
+                        break;
+                }
 
                 if (!rko->rko_err) {
                         /* Request succeeded but per-partition might have failed
@@ -2461,6 +2896,15 @@ rd_kafka_resp_err_t rd_kafka_toppar_op_seek(rd_kafka_toppar_t *rktp,
                 return RD_KAFKA_RESP_ERR_NO_ERROR;
         }
 
+        /* Stored needs a committed-offset lookup that only a start performs.
+         * Refuse it before issuing a version: an issued version makes
+         * dequeue discard the records of the unchanged applied position.
+         * The submitter owns \p replyq on every path. */
+        if (pos.offset == RD_KAFKA_OFFSET_STORED) {
+                rd_kafka_replyq_destroy(&replyq);
+                return RD_KAFKA_RESP_ERR__INVALID_ARG;
+        }
+
         /* Bump version barrier. */
         version = rd_kafka_toppar_version_new_barrier(rktp);
 
@@ -2601,6 +3045,8 @@ rd_kafka_toppars_pause_resume(rd_kafka_t *rk,
             flag & RD_KAFKA_TOPPAR_F_APP_PAUSE ? "Application" : "Library",
             pause ? "pausing" : "resuming", partitions->cnt);
 
+        rd_kafka_topic_partition_list_clear_replies(partitions);
+
         for (i = 0; i < partitions->cnt; i++) {
                 rd_kafka_topic_partition_t *rktpar = &partitions->elems[i];
                 rd_kafka_toppar_t *rktp;
@@ -2688,6 +3134,10 @@ void rd_kafka_toppar_enq_error(rd_kafka_toppar_t *rktp,
                 rd_kafka_share_toppar_enq_error(rktp, err);
                 return;
         }
+        /* The topic state these notices repeat is read through
+         * rd_kafka_position_conditions(). */
+        if (rktp->rktp_rkt->rkt_rk->rk_conf.consumer_partition_conditions)
+                return;
 
         rko           = rd_kafka_op_new(RD_KAFKA_OP_ERR);
         rko->rko_err  = err;
@@ -2919,8 +3369,11 @@ rd_kafka_topic_partition_update(rd_kafka_topic_partition_t *dst,
                 dstpriv->current_leader_epoch = srcpriv->current_leader_epoch;
 
                 dstpriv->topic_id = srcpriv->topic_id;
+                rd_kafka_topic_partition_copy_broker_reply(dst, src);
 
         } else if ((dstpriv = dst->_private)) {
+                rd_free(dstpriv->reply);
+                dstpriv->reply = NULL;
                 /* No private object in source, reset the fields. */
                 dstpriv->leader_epoch         = -1;
                 dstpriv->current_leader_epoch = -1;
@@ -2963,6 +3416,7 @@ static void rd_kafka_topic_partition_private_destroy(
     rd_kafka_topic_partition_private_t *parpriv) {
         if (parpriv->rktp)
                 rd_kafka_toppar_destroy(parpriv->rktp);
+        rd_free(parpriv->reply);
         rd_free(parpriv);
 }
 
@@ -4108,6 +4562,11 @@ rd_kafka_topic_partition_list_query_leaders_async_worker(rd_kafka_op_t *rko) {
 reply:
         /* Decommission worker state and reply to caller */
 
+        /* The lookup's interest in its topics' cache entries ends. */
+        if (rko->rko_u.leaders.partitions)
+                rd_kafka_metadata_cache_interest_lookup_remove(
+                    rk, rko->rko_u.leaders.partitions);
+
         if (rd_kafka_timer_stop(&rk->rk_timers, &rko->rko_u.leaders.query_tmr,
                                 RD_DO_LOCK))
                 rd_kafka_enq_once_del_source(rko->rko_u.leaders.eonce,
@@ -4193,6 +4652,9 @@ void rd_kafka_topic_partition_list_query_leaders_async(
         rko->rko_u.leaders.replyq = replyq;
         rko->rko_u.leaders.partitions =
             rd_kafka_topic_partition_list_copy(rktparlist);
+        /* Keep the topics cached until the lookup replies. */
+        rd_kafka_metadata_cache_interest_lookup_add(
+            rk, rko->rko_u.leaders.partitions);
         rko->rko_u.leaders.ts_timeout = rd_timeout_init(timeout_ms);
         rko->rko_u.leaders.cb         = cb;
         rko->rko_u.leaders.opaque     = opaque;
@@ -4214,6 +4676,42 @@ void rd_kafka_topic_partition_list_query_leaders_async(
                 rd_kafka_op_destroy(rko); /* Reply queue already disabled */
 }
 
+
+/**
+ * @brief Get leaders for all partitions in \p rktparlist, querying metadata
+ *        if needed.
+ *
+ * @param leaders is a pre-initialized (empty) list which will be populated
+ *        with the leader brokers and their partitions
+ *        (struct rd_kafka_partition_leader *)
+ *
+ * @remark Will not trigger topic auto creation (unless configured).
+ *
+ * @returns an error code on error.
+ *
+ * @locks rd_kafka_*lock() MUST NOT be held
+ */
+static rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders0(
+    rd_kafka_t *rk,
+    rd_kafka_topic_partition_list_t *rktparlist,
+    rd_list_t *leaders,
+    int timeout_ms);
+
+rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders(
+    rd_kafka_t *rk,
+    rd_kafka_topic_partition_list_t *rktparlist,
+    rd_list_t *leaders,
+    int timeout_ms) {
+        rd_kafka_resp_err_t err;
+
+        /* Keep the topics cached until the lookup returns, also when they
+         * arrive in separate Metadata replies. */
+        rd_kafka_metadata_cache_interest_lookup_add(rk, rktparlist);
+        err = rd_kafka_topic_partition_list_query_leaders0(rk, rktparlist,
+                                                           leaders, timeout_ms);
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, rktparlist);
+        return err;
+}
 
 static rd_kafka_resp_err_t rd_kafka_topic_partition_list_query_leaders0(
     rd_kafka_t *rk,
@@ -4566,6 +5064,7 @@ void rd_kafka_topic_partition_list_update(
                 d_priv->leader_epoch = s_priv->leader_epoch;
                 d_priv->current_leader_epoch = s_priv->current_leader_epoch;
                 d_priv->topic_id             = s_priv->topic_id;
+                rd_kafka_topic_partition_copy_broker_reply(d, s);
         }
 }
 
@@ -5126,4 +5625,42 @@ rd_kafka_topic_partition_list_union_by_id(rd_kafka_topic_partition_list_t *a,
         return rd_kafka_topic_partition_list_union0(
             a, b, rd_kafka_topic_partition_by_id_cmp,
             rd_kafka_topic_partition_hash_by_id);
+}
+
+const rd_kafka_broker_reply_t *
+rd_kafka_topic_partition_broker_reply(const rd_kafka_topic_partition_t *partition) {
+        const rd_kafka_topic_partition_private_t *priv = partition->_private;
+        return priv ? priv->reply : NULL;
+}
+
+void rd_kafka_topic_partition_set_broker_reply(
+    rd_kafka_topic_partition_t *partition, rd_kafka_broker_t *broker,
+    const rd_kafka_buf_t *request, int16_t code) {
+        rd_kafka_topic_partition_private_t *priv =
+            rd_kafka_topic_partition_get_private(partition);
+        rd_free(priv->reply);
+        priv->reply = code ? rd_kafka_broker_reply_new(
+            broker, request, code, RD_KAFKA_REPLY_PARTITION,
+            partition->topic, strlen(partition->topic), partition->partition,
+            0, NULL, 0) : NULL;
+}
+
+void rd_kafka_topic_partition_list_clear_replies(rd_kafka_topic_partition_list_t *list) {
+        int i;
+        for (i = 0; i < list->cnt; i++) {
+                rd_kafka_topic_partition_private_t *priv = list->elems[i]._private;
+                if (priv) {
+                        rd_free(priv->reply);
+                        priv->reply = NULL;
+                }
+        }
+}
+
+void rd_kafka_topic_partition_copy_broker_reply(rd_kafka_topic_partition_t *dst,
+                                                const rd_kafka_topic_partition_t *src) {
+        rd_kafka_broker_reply_t *reply = rd_kafka_broker_reply_copy(
+            rd_kafka_topic_partition_broker_reply(src));
+        rd_kafka_topic_partition_private_t *priv = rd_kafka_topic_partition_get_private(dst);
+        rd_free(priv->reply);
+        priv->reply = reply;
 }

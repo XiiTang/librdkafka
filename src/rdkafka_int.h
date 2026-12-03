@@ -297,6 +297,10 @@ struct rd_kafka_s {
         TAILQ_HEAD(, rd_kafka_broker_s) rk_brokers;
         rd_list_t rk_broker_by_id; /* Fast id lookups. */
         rd_atomic32_t rk_broker_cnt;
+        /* Configured/learned handles through final destruction, plus the
+         * logical coordinator places reserved at client construction. */
+        rd_atomic32_t rk_broker_population;
+        uint64_t rk_runtime_broker_serial; /* protected by rk write lock */
         /**  Logical brokers count.
          *   Used for calculating ERR__ALL_BROKERS_DOWN. */
         rd_atomic32_t rk_logical_broker_cnt;
@@ -338,6 +342,10 @@ struct rd_kafka_s {
 
         TAILQ_HEAD(, rd_kafka_topic_s) rk_topics;
         int rk_topic_cnt;
+        /** Partition handles of all topics, UA handles included, from
+         *  admission until destroyed: checked against
+         *  partition.population.max. */
+        rd_atomic32_t rk_partition_cnt;
 
         struct rd_kafka_cgrp_s *rk_cgrp;
 
@@ -482,6 +490,7 @@ struct rd_kafka_s {
         /* First fatal error. */
         struct {
                 rd_atomic32_t err; /**< rd_kafka_resp_err_t */
+                rd_kafka_broker_reply_t *reply;
                 char *errstr;      /**< Protected by rk_lock */
                 int cnt;           /**< Number of errors raised, only
                                     *   the first one is stored. */
@@ -640,12 +649,14 @@ struct rd_kafka_s {
 
                 /**< Current transaction error. */
                 rd_kafka_resp_err_t txn_err;
+                rd_kafka_broker_reply_t *txn_reply;
 
                 /**< Current transaction error string, if any. */
                 char *txn_errstr;
 
                 /**< Last InitProducerIdRequest error. */
                 rd_kafka_resp_err_t txn_init_err;
+                rd_kafka_broker_reply_t *txn_init_reply;
 
                 /**< Waiting for transaction coordinator query response */
                 rd_bool_t txn_wait_coord;
@@ -666,6 +677,7 @@ struct rd_kafka_s {
                 /** Application consumer queue for messages, events and errors.
                  *  (typically points to rkcg_q) */
                 rd_kafka_q_t *q;
+                rd_kafka_q_t *recordq; /**< Optional event-only Fetch queue. */
                 /** Current assigned partitions through assign() et.al. */
                 rd_kafka_assignment_t assignment;
                 /** Waiting for this number of commits to finish. */
@@ -1267,6 +1279,9 @@ rd_kafka_set_last_error(rd_kafka_resp_err_t err, int errnox) {
 }
 
 
+int rd_kafka_set_fatal_error_reply(rd_kafka_t *, rd_dolock_t,
+    rd_kafka_resp_err_t, const rd_kafka_broker_reply_t *, const char *, ...)
+    RD_FORMAT(printf, 5, 6);
 int rd_kafka_set_fatal_error0(rd_kafka_t *rk,
                               rd_dolock_t do_lock,
                               rd_kafka_resp_err_t err,
@@ -1293,9 +1308,12 @@ rd_kafka_fatal_error_code(rd_kafka_t *rk) {
          * 1) the idempotent producer
          * 2) static consumers (group.instance.id)
          * 3) Group using consumer protocol (Introduced in KIP-848). See exact
-         *    errors in rd_kafka_cgrp_handle_ConsumerGroupHeartbeat() */
+         *    errors in rd_kafka_cgrp_handle_ConsumerGroupHeartbeat()
+         * 4) broker.population.max and partition.population.max. */
         if (rd_kafka_producer_can_have_fatal_errors(rk) ||
-            rd_kafka_consumer_can_have_fatal_errors(rk))
+            rd_kafka_consumer_can_have_fatal_errors(rk) ||
+            rk->rk_conf.broker_population_max > 0 ||
+            rk->rk_conf.partition_population_max > 0)
                 return rd_atomic32_get(&rk->rk_fatal.err);
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;

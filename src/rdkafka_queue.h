@@ -62,6 +62,7 @@ struct rd_kafka_q_s {
         int64_t rkq_qsize;              /* Size of all entries in queue */
         int rkq_refcnt;
         int rkq_flags;
+#define RD_KAFKA_Q_F_RECORD_SOURCE 0x20 /* Serialized forwarding to recordq */
 #define RD_KAFKA_Q_F_ALLOCATED 0x1 /* Allocated: rd_free on destroy */
 #define RD_KAFKA_Q_F_READY                                                     \
         0x2 /* Queue is ready to be used.                                      \
@@ -205,6 +206,16 @@ static RD_INLINE RD_UNUSED void rd_kafka_q_disable0(rd_kafka_q_t *rkq,
 #define rd_kafka_q_disable(rkq) rd_kafka_q_disable0(rkq, 1 /*lock*/)
 
 int rd_kafka_q_purge0(rd_kafka_q_t *rkq, int do_lock);
+typedef enum {
+        RD_KAFKA_Q_EXTRACT_OUTDATED, /**< Ops older than \p version */
+        RD_KAFKA_Q_EXTRACT_ALL,      /**< Every op of the partition */
+        RD_KAFKA_Q_EXTRACT_TERMINAL, /**< Terminal reset notices */
+} rd_kafka_q_extract_t;
+void rd_kafka_q_extract_toppar(rd_kafka_q_t *rkq,
+                               rd_kafka_toppar_t *rktp,
+                               int32_t version,
+                               rd_kafka_q_extract_t which,
+                               struct rd_kafka_op_head_s *removed);
 #define rd_kafka_q_purge(rkq) rd_kafka_q_purge0(rkq, 1 /*lock*/)
 void rd_kafka_q_purge_toppar_version(rd_kafka_q_t *rkq,
                                      rd_kafka_toppar_t *rktp,
@@ -409,6 +420,22 @@ rd_kafka_q_enq0(rd_kafka_q_t *rkq, rd_kafka_op_t *rko, int at_head) {
 }
 
 
+/* Insert on a ready, unforwarded queue with its lock held. */
+static RD_INLINE RD_UNUSED void
+rd_kafka_q_enq_local(rd_kafka_q_t *rkq,
+                    rd_kafka_op_t *rko,
+                    const rd_kafka_q_t *orig_destq,
+                    int at_head) {
+        if (!rko->rko_serve && orig_destq->rkq_serve) {
+                rko->rko_serve        = orig_destq->rkq_serve;
+                rko->rko_serve_opaque = orig_destq->rkq_opaque;
+        }
+        rd_kafka_q_enq0(rkq, rko, at_head);
+        cnd_signal(&rkq->rkq_cond);
+        if (rkq->rkq_qlen == 1)
+                rd_kafka_q_io_event(rkq);
+}
+
 /**
  * @brief Enqueue \p rko either at head or tail of \p rkq.
  *
@@ -445,22 +472,30 @@ static RD_INLINE RD_UNUSED int rd_kafka_q_enq1(rd_kafka_q_t *rkq,
                 return rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR__DESTROY);
         }
 
-        if (!(fwdq = rd_kafka_q_fwd_get(rkq, 0))) {
-                if (!rko->rko_serve && orig_destq->rkq_serve) {
-                        /* Store original queue's serve callback and opaque
-                         * prior to forwarding. */
-                        rko->rko_serve        = orig_destq->rkq_serve;
-                        rko->rko_serve_opaque = orig_destq->rkq_opaque;
+        fwdq = rkq->rkq_fwdq;
+        if (rkq->rkq_flags & RD_KAFKA_Q_F_RECORD_SOURCE) {
+                /* Assignment removal extracts its ops and unlinks under
+                 * this lock. An unassigned source has no reader. */
+                rd_bool_t ready = rd_false;
+                if (fwdq) {
+                        mtx_lock(&fwdq->rkq_lock);
+                        rd_dassert(!fwdq->rkq_fwdq);
+                        ready = fwdq->rkq_flags & RD_KAFKA_Q_F_READY;
+                        if (ready)
+                                rd_kafka_q_enq_local(fwdq, rko, orig_destq,
+                                                     at_head);
+                        mtx_unlock(&fwdq->rkq_lock);
                 }
-
-                rd_kafka_q_enq0(rkq, rko, at_head);
-                cnd_signal(&rkq->rkq_cond);
-                if (rkq->rkq_qlen == 1)
-                        rd_kafka_q_io_event(rkq);
-
+                if (do_lock)
+                        mtx_unlock(&rkq->rkq_lock);
+                if (!ready)
+                        return rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR__DESTROY);
+        } else if (!fwdq) {
+                rd_kafka_q_enq_local(rkq, rko, orig_destq, at_head);
                 if (do_lock)
                         mtx_unlock(&rkq->rkq_lock);
         } else {
+                rd_kafka_q_keep(fwdq);
                 if (do_lock)
                         mtx_unlock(&rkq->rkq_lock);
                 rd_kafka_q_enq1(fwdq, rko, orig_destq, at_head, 1 /*do lock*/);

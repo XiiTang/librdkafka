@@ -415,6 +415,10 @@ typedef enum {
         RD_KAFKA_RESP_ERR__INVALID_DIFFERENT_RECORD = -138,
         /** Broker is going away but client isn't terminating */
         RD_KAFKA_RESP_ERR__DESTROY_BROKER = -137,
+        /** broker.population.max reached */
+        RD_KAFKA_RESP_ERR__BROKER_POPULATION = -136,
+        /** partition.population.max reached */
+        RD_KAFKA_RESP_ERR__PARTITION_POPULATION = -135,
 
         /** End internal error codes */
         RD_KAFKA_RESP_ERR__END = -100,
@@ -927,6 +931,32 @@ int rd_kafka_error_is_retriable(const rd_kafka_error_t *error);
 RD_EXPORT
 int rd_kafka_error_txn_requires_abort(const rd_kafka_error_t *error);
 
+/** Immutable facts decoded from the response belonging to this result.
+ * All pointers are borrowed until the result owner is destroyed. NULL/0
+ * explanation means no non-empty explanation was received. Native diagnostic
+ * strings and native error flags remain independent of these wire facts.
+ */
+typedef enum {
+        RD_KAFKA_REPLY_REQUEST, RD_KAFKA_REPLY_TOPIC, RD_KAFKA_REPLY_PARTITION,
+        RD_KAFKA_REPLY_GROUP, RD_KAFKA_REPLY_RESOURCE,
+        RD_KAFKA_REPLY_AUTHENTICATION
+} rd_kafka_reply_target_t;
+typedef struct rd_kafka_broker_reply_s {
+        int16_t api_key, api_version, code;
+        int32_t broker_id;
+        const char *peer;
+        rd_kafka_reply_target_t target;
+        const char *name;
+        size_t name_size;
+        int32_t partition;
+        int8_t resource_type;
+        const char *explanation;
+        size_t explanation_size;
+} rd_kafka_broker_reply_t;
+
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_error_broker_reply(const rd_kafka_error_t *error);
+
 /**
  * @brief Free and destroy an error object.
  *
@@ -1200,6 +1230,7 @@ typedef enum rd_kafka_vtype_t {
         RD_KAFKA_VTYPE_HEADER,    /**< (const char *, const void *, ssize_t)
                                    *   Message Header */
         RD_KAFKA_VTYPE_HEADERS,   /**< (rd_kafka_headers_t *) Headers list */
+        RD_KAFKA_VTYPE_TIMESTAMP_EXACT, /**< (int64_t) UTC milliseconds, including zero */
 } rd_kafka_vtype_t;
 
 
@@ -1474,6 +1505,22 @@ rd_kafka_header_get_all(const rd_kafka_headers_t *hdrs,
                         const char **namep,
                         const void **valuep,
                         size_t *sizep);
+
+/**
+ * @brief Borrow a header's complete name bytes and value by index.
+ *
+ * Same semantics as rd_kafka_header_get_all(), with the stored name length
+ * returned in \p name_sizep, excluding its appended terminator. An empty name
+ * has length zero; an embedded NUL is data, not a name delimiter.
+ * The returned pointers are valid only while the list and item remain valid.
+ * All output parameter addresses must be non-NULL. An absent index returns
+ * RD_KAFKA_RESP_ERR__NOENT without writing any output parameter.
+ * This function does not allocate, mutate or transfer ownership.
+ */
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_header_get_all_with_name_size(
+    const rd_kafka_headers_t *hdrs, size_t idx,
+    const char **namep, size_t *name_sizep,
+    const void **valuep, size_t *sizep);
 
 
 
@@ -3756,6 +3803,18 @@ RD_EXPORT
 rd_kafka_queue_t *rd_kafka_queue_get_consumer(rd_kafka_t *rk);
 
 /**
+ * @returns a reference to the separate record queue of an opted-in
+ *          high-level consumer, or NULL if it has no such queue.
+ *
+ * Serve this queue with rd_kafka_queue_poll() and continue polling the
+ * consumer queue for rebalance and other control events. The record queue
+ * must not be forwarded, used as a reply target, or used with the batch
+ * consume API. Release the reference with rd_kafka_queue_destroy().
+ */
+RD_EXPORT
+rd_kafka_queue_t *rd_kafka_queue_get_consumer_records(rd_kafka_t *rk);
+
+/**
  * @returns a reference to the partition's queue, or NULL if
  *          partition is invalid.
  *
@@ -4757,6 +4816,34 @@ rd_kafka_committed(rd_kafka_t *rk,
  */
 RD_EXPORT rd_kafka_resp_err_t
 rd_kafka_position(rd_kafka_t *rk, rd_kafka_topic_partition_list_t *partitions);
+
+
+/**
+ * @brief Retrieve the current position and partition conditions of the
+ *        consumer for the list of partitions, without creating handles.
+ *
+ * Each element's offset and err are set as by rd_kafka_position(), except
+ * that a partition the client holds no handle for is reported with
+ * RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION instead of being created.
+ *
+ * \p metadata_errs and \p start_errs must each hold partitions->cnt
+ * elements. For each partition, \p metadata_errs is set to its current
+ * Metadata condition as the client last accepted it: the reason of a
+ * missing or invalid topic, a topic authorization error,
+ * RD_KAFKA_RESP_ERR__UNKNOWN_TOPIC while the topic metadata is not known,
+ * RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION for a partition the topic does not
+ * list, or RD_KAFKA_RESP_ERR_NO_ERROR. \p start_errs is set to the last
+ * error of an unresolved start-offset lookup the consumer is still
+ * retrying, or RD_KAFKA_RESP_ERR_NO_ERROR. The start error is maintained
+ * only when `consumer.partition.conditions` is enabled.
+ *
+ * Nothing is sent and nothing waits.
+ */
+RD_EXPORT rd_kafka_resp_err_t
+rd_kafka_position_conditions(rd_kafka_t *rk,
+                             rd_kafka_topic_partition_list_t *partitions,
+                             rd_kafka_resp_err_t *metadata_errs,
+                             rd_kafka_resp_err_t *start_errs);
 
 
 
@@ -11787,7 +11874,86 @@ rd_kafka_error_t *rd_kafka_abort_transaction(rd_kafka_t *rk, int timeout_ms);
 
 /**@}*/
 
+/** Caller-owned transport hook. The stable instance identifier distinguishes
+ * additional brokers from reconnection of an existing broker. */
+RD_EXPORT void rd_kafka_conf_set_runtime_connect_cb(rd_kafka_conf_t *, int (*)(int,const char *,uint64_t,void *));
+
+/** Optional admission hook before each SASL exchange, including in-place
+ * reauthentication. Return zero to proceed or nonzero to refuse before the
+ * provider reads credentials or emits a token. Runs on the broker thread. */
+RD_EXPORT void rd_kafka_conf_set_runtime_sasl_admit_cb(rd_kafka_conf_t *,
+    int (*)(const char *broker, void *opaque));
+
 /* @cond NO_DOC */
+/** Runtime-only SASL callback: 0=start, 1=challenge, 2=destroy. Invoked on a
+ * native broker thread. No callback falls back to an OS SASL provider. The
+ * caller owns *state; destroy is always called if start assigned it. Token
+ * output has a fixed 64 KiB bound and is wiped after native framing copies it.
+ * complete means the local exchange is complete; peer success is still required.
+ */
+typedef int (*rd_kafka_runtime_sasl_cb_t)(int action, const char *broker,
+    const unsigned char *input, size_t input_len, void **state,
+    unsigned char *output, size_t capacity, size_t *output_len,
+    int *complete, void *opaque);
+RD_EXPORT void rd_kafka_conf_set_runtime_sasl_cb(rd_kafka_conf_t *conf,
+    rd_kafka_runtime_sasl_cb_t callback);
+
+
+/* Borrowed immutable projections: valid until the named owner is destroyed.
+ * NULL means no decoded reply belongs to this result, including local errors. */
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_event_broker_reply(const rd_kafka_event_t *event);
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_message_broker_reply(const rd_kafka_message_t *message);
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_topic_partition_broker_reply(const rd_kafka_topic_partition_t *partition);
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_topic_result_broker_reply(const rd_kafka_topic_result_t *result);
+RD_EXPORT const rd_kafka_broker_reply_t *
+rd_kafka_ConfigResource_broker_reply(const rd_kafka_ConfigResource_t *resource);
+
+
+/* Rich synchronous APIs share the original dispatch, retries and timeout.
+ * Each function sets *errorp to NULL initially; a failed completion returns an owned complex
+ * error (destroy with rd_kafka_error_destroy), with only its selected reply.
+ * Metadata keeps its original ownership convention. The two partition-list
+ * queries transfer actual completed entries even on overall error; unanswered
+ * offsets are invalid rather than echoed input timestamps/offsets.
+ * The legacy API names keep their original success-only transfer conventions. */
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_metadata_with_error(
+    rd_kafka_t *, int, rd_kafka_topic_t *, const rd_kafka_metadata_t **, int,
+    rd_kafka_error_t **);
+RD_EXPORT const rd_kafka_broker_reply_t *rd_kafka_metadata_broker_reply(
+    const rd_kafka_metadata_t *, const char *, int32_t);
+
+/* list_groups_with_error always returns its owned completed group list, if
+ * created, independently of overall status. Destroy it with group_list_destroy.
+ * Each callback-observed failed subrequest is retained separately in this
+ * call's owned error array; a later success does not erase it. Destroy the
+ * array and its errors with group_list_broker_errors_destroy. api_version -1
+ * means request construction failed before version selection. */
+typedef struct rd_kafka_group_list_broker_error_s {
+        int32_t broker_id;
+        const char *peer;
+        int16_t api_key, api_version;
+        const rd_kafka_error_t *error;
+} rd_kafka_group_list_broker_error_t;
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_list_groups_with_error(
+    rd_kafka_t *, const char *, const struct rd_kafka_group_list **, int,
+    rd_kafka_error_t **, rd_kafka_group_list_broker_error_t **, size_t *);
+RD_EXPORT void rd_kafka_group_list_broker_errors_destroy(
+    rd_kafka_group_list_broker_error_t *, size_t);
+RD_EXPORT const rd_kafka_broker_reply_t *rd_kafka_group_info_broker_reply(
+    const struct rd_kafka_group_info *);
+
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_committed_with_error(
+    rd_kafka_t *, rd_kafka_topic_partition_list_t *, int, rd_kafka_error_t **);
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_offsets_for_times_with_error(
+    rd_kafka_t *, rd_kafka_topic_partition_list_t *, int, rd_kafka_error_t **);
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_query_watermark_offsets_with_error(
+    rd_kafka_t *, const char *, int32_t, int64_t *, int64_t *, int, rd_kafka_error_t **);
+/* Owned copy of the first native fatal code/flags/reply, or NULL. */
+RD_EXPORT rd_kafka_error_t *rd_kafka_fatal_error_copy(rd_kafka_t *);
 #ifdef __cplusplus
 }
 #endif
