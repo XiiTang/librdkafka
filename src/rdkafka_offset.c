@@ -927,18 +927,11 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                 rd_kafka_toppar_set_fetch_state(
                     rktp, RD_KAFKA_TOPPAR_FETCH_RESET_ERROR);
 
-        } else if (pos.offset == RD_KAFKA_OFFSET_BEGINNING &&
-                   rktp->rktp_lo_offset >= 0) {
-                /* Use cached log start from last Fetch if available.
-                 * Note: The cached end offset (rktp_ls_offset) can't be
-                 *       used here since the End offset is a constantly moving
-                 *       target as new messages are produced. */
-                extra            = "cached BEGINNING offset ";
-                pos.offset       = rktp->rktp_lo_offset;
-                pos.leader_epoch = -1;
-                rd_kafka_toppar_next_offset_handle(rktp, pos);
-
         } else {
+                /* Beginning, end and tail are resolved by the current
+                 * leader's ListOffsets reply. The log start cached from
+                 * Fetch and lag replies is an observation that may belong
+                 * to an earlier position or leader. */
                 /* Else query cluster for offset */
                 rktp->rktp_query_pos = pos;
                 rd_kafka_toppar_set_fetch_state(
@@ -1580,7 +1573,9 @@ void rd_kafka_offset_query_tmr_cb(rd_kafka_timers_t *rkts, void *arg) {
                      rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
                      rd_kafka_fetch_pos2str(rktp->rktp_query_pos),
                      rd_kafka_fetch_states[rktp->rktp_fetch_state]);
-        rd_kafka_toppar_offset_request(rktp, rktp->rktp_query_pos, 0);
+        /* Only a lookup still waiting to be sent is armed by the timer. */
+        if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
+                rd_kafka_toppar_offset_request(rktp, rktp->rktp_query_pos, 0);
         rd_kafka_toppar_unlock(rktp);
 }
 

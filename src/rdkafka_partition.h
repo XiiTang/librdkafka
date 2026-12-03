@@ -409,6 +409,12 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
                                    *   This is used by cgrp to keep
                                    *   track of whether the toppar has
                                    *   been started or not. */
+        const void *rktp_offset_lookup; /**< The selected logical
+                                         *   ListOffsets lookup context:
+                                         *   set when a lookup is armed,
+                                         *   settled by its reply. Identity
+                                         *   only, not owned. Protected by
+                                         *   rktp_lock. */
         const rd_kafka_buf_t *rktp_fetch_request; /**< The Fetch request
                                                     *   selected for this
                                                     *   partition's current
