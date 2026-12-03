@@ -1438,6 +1438,15 @@ void rd_kafka_op_handle_OffsetFetch(rd_kafka_t *rk,
         offsets = rd_kafka_topic_partition_list_copy(
             rko->rko_u.offset_fetch.partitions);
 
+        /* A partition's legacy Stored lookup starts only from a row the
+         * reply decoded: a row it omits keeps this error instead of the
+         * copied default, which would otherwise read as "no commit". */
+        if (rkbuf && rko->rko_u.offset_fetch.lookup) {
+                rd_kafka_topic_partition_t *row;
+                RD_KAFKA_TPLIST_FOREACH(row, offsets)
+                row->err = RD_KAFKA_RESP_ERR__BAD_MSG;
+        }
+
         /* If all partitions already had usable offsets then there
          * was no request sent and thus no reply, the offsets list is
          * good to go.. */
@@ -1462,6 +1471,8 @@ void rd_kafka_op_handle_OffsetFetch(rd_kafka_t *rk,
         rko_reply->rko_err                       = err;
         rko_reply->rko_u.offset_fetch.partitions = offsets;
         rko_reply->rko_u.offset_fetch.do_free    = 1;
+        rko_reply->rko_u.offset_fetch.lookup = rko->rko_u.offset_fetch.lookup;
+        rko->rko_u.offset_fetch.lookup       = NULL;
         if (rko->rko_rktp)
                 rko_reply->rko_rktp = rd_kafka_toppar_keep(rko->rko_rktp);
 

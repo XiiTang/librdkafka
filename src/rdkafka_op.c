@@ -332,6 +332,9 @@ void rd_kafka_op_destroy(rd_kafka_op_t *rko) {
                     rko->rko_u.offset_fetch.do_free)
                         rd_kafka_topic_partition_list_destroy(
                             rko->rko_u.offset_fetch.partitions);
+                if (rko->rko_u.offset_fetch.lookup)
+                        rd_kafka_toppar_lookup_release(
+                            rko->rko_u.offset_fetch.lookup);
                 break;
 
         case RD_KAFKA_OP_OFFSET_COMMIT:

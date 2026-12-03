@@ -334,6 +334,10 @@ struct rd_kafka_op_s {
                         /** Require stable (txn-commited) offsets */
                         rd_bool_t require_stable_offsets;
                         int do_free; /* free .partitions on destroy() */
+                        /** Legacy Stored lookup of a partition: its
+                         *  selected lookup context, owned by the op and
+                         *  carried to the reply. */
+                        void *lookup;
                 } offset_fetch;
 
                 struct {
