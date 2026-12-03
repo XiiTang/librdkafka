@@ -669,3 +669,114 @@ The legacy variadic tag and single and batch APIs retain their clock default.
 Boundless's Produce adapter uses this tag through Rust `BaseRecord`.
 The Boundless Kafka test `epoch_zero_and_an_omitted_produce_timestamp_are_distinct`
 checks the timestamps on consumed records and the original delivery reports.
+
+## Boundless #1072, #1073, #1616: position currency (kafka-2)
+
+Base: `a24ab676` on `boundless` (2.12.1 with the patches above). Compared with
+upstream releases v2.12.1 through v2.16.0 and master `52d97b8d`; none of the
+paths below changed there except the stock batch progress fix.
+
+**Upstream #5213, taken as written.** `7afc6ca6` (released in v2.13.2) is
+cherry-picked unchanged with its `0137-barrier_batch_consume` EOF test: batch
+consume books progress only for a successful `RD_KAFKA_OP_FETCH`, so an error
+notice (EOF, either reset notice) no longer advances the application position.
+Only its CHANGELOG hunk was dropped.
+
+**Application progress only for current-version records**
+(`rd_kafka_fetch_op_app_progress`). Upstream reads the record's version
+outside the partition lock when it books progress; a Seek applied between the
+dequeue version check and the booking moved the new position back. Here the
+check and the write happen under the partition lock, and the batch paths book
+only a position that advances.
+
+**A Stored Seek is refused before a version is issued.** Upstream issues the
+barrier and then resolves Stored in the handler through OffsetFetch, so even a
+Seek it cannot honour discards the queued records of the unchanged position
+(Boundless #1073). `rd_kafka_toppar_op_seek` now answers `_INVALID_ARG` for
+`RD_KAFKA_OFFSET_STORED` and destroys the reply queue; no handler path remains.
+Error path compared with upstream: upstream's handler answered Stored through
+the same reply queue after its OffsetFetch; the refusal replaces that answer
+on the same reply queue contract, and sibling rows of a list Seek are applied.
+
+**Terminal offset reset stays recoverable.** With `auto.offset.reset=error`
+upstream leaves the partition in `NONE` with an error notice that a later
+Pause/Resume or Seek barrier purges or that outlives a replacing Seek.
+The partition now enters `RD_KAFKA_TOPPAR_FETCH_RESET_ERROR`; its notice is
+marked terminal (`rd_kafka_consumer_err_terminal`), survives the version
+purge (`rd_kafka_q_purge_toppar_version` stops at terminal notices) and is
+retired only by an accepted start, stop or Seek, which follow the forwarding
+chain. Seek accepts the state unless a stop is pending (`_STATE`). Upstream's
+error path purges the notice with every barrier; this keeps one notice per
+terminal state and removes it when the state is replaced.
+
+**Fetch replies and definitive Fetch resets apply only to the current
+position.** Upstream checks the broker and fetch version before the reply is
+decoded but publishes records, moves the cursor and starts an
+`OFFSET_OUT_OF_RANGE` reset without rechecking, and its preferred-replica and
+backoff branches act on a stale reply. The selected request buffer
+(`rktp_fetch_request`) is recorded at Fetch build; `rd_kafka_toppar_fetch_current`
+is the one check, and `rd_kafka_toppar_fetch_publish` the final handoff for
+both queues. An out-of-range reset is a callback op holding the request buffer
+and applied only if it is still the selected request at the applied version;
+its `_DESTROY` releases the buffer before any partition lock. Retry/backoff:
+upstream backs off the partition for any error reply; a stale reply here does
+not back off the current position.
+
+**ListOffsets lookups settle only for the selected request; Tail resolves
+once.** Upstream's ListOffsets reply handler retries or refreshes on errors
+even when a newer lookup replaced it, and subtracts the Tail count in
+`rd_kafka_toppar_next_offset_handle`, so an absolute position reached later
+(a truncation correction, a Stored row) was counted back again. The lookup
+context (`rktp_offset_lookup`) is the selection; a stale reply only frees its
+context, with no retry or refresh (upstream retries it). Tail arithmetic moves
+into the reply settlement from the original selector. The cached log-start
+shortcut for `BEGINNING` (upstream still has it) is removed: earliest asks the
+current leader. The offset-query timer acts only in `OFFSET_QUERY`.
+
+**Leader-epoch validation replies act only on the selected validation.**
+Upstream's `OffsetForLeaderEpoch` callback uses a partition flag and applies a
+truncation Seek with version zero, which no fence can reject. The request
+context (`rktp_validation_request`) carries version, position and leader; the
+callback handles `_DESTROY` first and settles only the selected request. A
+truncation correction reserves the next version with `rd_atomic32_cas`, so a
+later issued op wins. Pause/Resume re-arm a pending lookup or validation after
+their version bump (upstream lets the bump orphan them). Retry: a non-current
+reply is dropped instead of retried.
+
+**Assignment OffsetFetch settles every eligible key once.** Upstream allows
+one outstanding query only while `.queried` is non-empty, writes
+`rktp_committed_pos` while decoding, starts an omitted key from its copied
+default (`INVALID`, read as "no commit") and handles stale member epoch only
+for some list shapes. Here a `query_live` flag holds the slot through retries;
+`.queried` holds the eligible keys with their applied op versions; at final
+completion each still-eligible key gets a checked start, a new Stored lookup
+(stale member epoch, behind the heartbeat gate; an unstable commit when the
+assignment changed) or a refusal with its actual error (`_BAD_MSG` for a key
+the reply omitted). A reply with no eligible key emits nothing. Compared with
+upstream's retry path: the in-buffer retry for an unchanged assignment is
+kept; open upstream PR #5589 (coordinator failover requeue) is not merged
+and is not taken.
+
+**Legacy Stored OffsetFetch.** The per-partition broker Stored lookup carries
+its lookup context through the request; only the selected lookup at the
+applied version may start, retry or reset, and a row the reply omitted is
+`_BAD_MSG` instead of the copied default.
+
+**A forced clear refuses a replaced assignment change.** Under a fatal error
+or termination upstream turns every assign call into a full unassign and
+reports success, also for a call that asked for something else. The clear
+still runs, and only a false success is removed: a nonempty `assign()` or
+`incremental_assign()`, and an `incremental_unassign()` whose partitions are
+not exactly the current assignment, answer `_FATAL` (naming the actual fatal
+error) or `_STATE` while terminating. A full unassign keeps the clear's
+result, an empty incremental call is acknowledged, and an
+`incremental_unassign()` of exactly the current assignment, which the clear
+performs, keeps its success: the revoke callback of a closing cooperative
+consumer (upstream 0029, 0117, 0147, 0139 under the consumer protocol).
+
+Tests: `tests/0161-position_currency.c` (Stored Seek refusal incl. legacy API
+and mixed rows, terminal reset recovery with and without Pause/Resume, earliest
+queries the leader, forced-clear assignment results incl. a matching
+`incremental_unassign()`, Tail resolved once);
+upstream `0137` for #5213. Boundless drives the stale-reply paths through its
+own wire relay regressions.
