@@ -90,6 +90,35 @@ static RD_INLINE int32_t RD_UNUSED rd_atomic32_sub(rd_atomic32_t *ra,
 }
 
 /**
+ * @brief Set the atomic value to \p desired if it is \p expected.
+ * @returns non-zero if the value was set.
+ */
+static RD_INLINE int RD_UNUSED rd_atomic32_cas(rd_atomic32_t *ra,
+                                               int32_t expected,
+                                               int32_t desired) {
+#ifdef __SUNPRO_C
+        return atomic_cas_32((volatile uint32_t *)&ra->val, (uint32_t)expected,
+                             (uint32_t)desired) == (uint32_t)expected;
+#elif defined(_WIN32)
+        return InterlockedCompareExchange((LONG *)&ra->val, desired,
+                                          expected) == expected;
+#elif HAVE_ATOMICS_32 && HAVE_ATOMICS_32_ATOMIC
+        return __atomic_compare_exchange_n(&ra->val, &expected, desired, 0,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#elif HAVE_ATOMICS_32 && HAVE_ATOMICS_32_SYNC
+        return __sync_bool_compare_and_swap(&ra->val, expected, desired);
+#else
+        int r;
+        mtx_lock(&ra->lock);
+        r = ra->val == expected;
+        if (r)
+                ra->val = desired;
+        mtx_unlock(&ra->lock);
+        return r;
+#endif
+}
+
+/**
  * @warning The returned value is the nominal value and will be outdated
  *          by the time the application reads it.
  *          It should not be used for exact arithmetics, any correlation

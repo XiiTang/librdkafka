@@ -144,6 +144,8 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                            const char *fmt,
                            ...) RD_FORMAT(printf, 5, 6);
 
+rd_bool_t rd_kafka_offset_validation_sent_to(const void *validation,
+                                             const rd_kafka_broker_t *rkb);
 void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...)
     RD_FORMAT(printf, 2, 3);
 
