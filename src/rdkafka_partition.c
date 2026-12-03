@@ -1577,52 +1577,12 @@ void rd_kafka_toppar_next_offset_handle(rd_kafka_toppar_t *rktp,
 
 
 /**
- * @brief Request context of a partition's start lookup (logical ListOffsets
- *        or legacy broker Stored OffsetFetch): its identity as the
- *        partition's selected lookup (rktp_offset_lookup), the applied op
- *        version and the original selector it was armed for. Native
- *        in-buffer retries keep it; a newly armed lookup replaces it.
- */
-typedef struct rd_kafka_toppar_lookup_s {
-        rd_kafka_toppar_t *rktp;        /**< Refcounted */
-        int32_t version;                /**< Applied op version */
-        rd_kafka_fetch_pos_t query_pos; /**< Original selector */
-} rd_kafka_toppar_lookup_t;
-
-static void rd_kafka_toppar_lookup_destroy(rd_kafka_toppar_lookup_t *lookup) {
-        rd_kafka_toppar_destroy(lookup->rktp);
-        rd_free(lookup);
-}
-
-void rd_kafka_toppar_lookup_release(void *lookup) {
-        rd_kafka_toppar_lookup_destroy(lookup);
-}
-
-/**
- * @brief Arm a new start lookup for \p query_pos: it replaces any earlier
- *        one before it is submitted, also on the same broker.
- * @locks_required rd_kafka_toppar_lock(rktp)
- */
-static rd_kafka_toppar_lookup_t *
-rd_kafka_toppar_lookup_new(rd_kafka_toppar_t *rktp,
-                           rd_kafka_fetch_pos_t query_pos) {
-        rd_kafka_toppar_lookup_t *lookup = rd_calloc(1, sizeof(*lookup));
-        lookup->rktp                     = rd_kafka_toppar_keep(rktp);
-        lookup->version                  = rktp->rktp_op_version;
-        lookup->query_pos                = query_pos;
-        rktp->rktp_offset_lookup         = lookup;
-        return lookup;
-}
-
-
-/**
  * Fetch committed offset for a single partition. (simple consumer)
  *
  * Locality: toppar thread
  */
 void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
-                                  rd_kafka_replyq_t replyq,
-                                  void *lookup) {
+                                  rd_kafka_replyq_t replyq) {
         rd_kafka_t *rk = rktp->rktp_rkt->rkt_rk;
         rd_kafka_topic_partition_list_t *part;
         rd_kafka_op_t *rko;
@@ -1647,12 +1607,28 @@ void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
         rko->rko_u.offset_fetch.require_stable_offsets =
             rk->rk_conf.isolation_level == RD_KAFKA_READ_COMMITTED;
         rko->rko_u.offset_fetch.do_free = 1;
-        rko->rko_u.offset_fetch.lookup  = lookup;
 
         rd_kafka_q_enq(rktp->rktp_cgrp->rkcg_ops, rko);
 }
 
 
+
+/**
+ * @brief Request context of a logical ListOffsets lookup: its identity as
+ *        the partition's selected lookup (rktp_offset_lookup), the applied
+ *        op version and the original selector it was armed for. Native
+ *        in-buffer retries keep it; a newly armed lookup replaces it.
+ */
+typedef struct rd_kafka_toppar_lookup_s {
+        rd_kafka_toppar_t *rktp;        /**< Refcounted */
+        int32_t version;                /**< Applied op version */
+        rd_kafka_fetch_pos_t query_pos; /**< Original selector */
+} rd_kafka_toppar_lookup_t;
+
+static void rd_kafka_toppar_lookup_destroy(rd_kafka_toppar_lookup_t *lookup) {
+        rd_kafka_toppar_destroy(lookup->rktp);
+        rd_free(lookup);
+}
 
 /**
  * @returns true if \p lookup is still the partition's selected logical
@@ -1971,8 +1947,7 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                  */
                 rd_kafka_toppar_offset_fetch(
                     rktp,
-                    RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version),
-                    rd_kafka_toppar_lookup_new(rktp, query_pos));
+                    RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version));
 
         } else {
                 rd_kafka_topic_partition_list_t *offsets;
@@ -1992,7 +1967,13 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                            rd_kafka_offset2str(query_pos.offset),
                            rktp->rktp_op_version);
 
-                lookup = rd_kafka_toppar_lookup_new(rktp, query_pos);
+                /* This lookup replaces any earlier one before it is
+                 * submitted, also on the same broker. */
+                lookup            = rd_calloc(1, sizeof(*lookup));
+                lookup->rktp      = rd_kafka_toppar_keep(rktp);
+                lookup->version   = rktp->rktp_op_version;
+                lookup->query_pos = query_pos;
+                rktp->rktp_offset_lookup = lookup;
 
                 if (query_pos.offset <= RD_KAFKA_OFFSET_TAIL_BASE)
                         query_pos.offset = RD_KAFKA_OFFSET_END;
@@ -2551,34 +2532,9 @@ static rd_kafka_op_res_t rd_kafka_toppar_op_serve(rd_kafka_t *rk,
                 rd_kafka_topic_partition_list_t *offsets =
                     rko->rko_u.offset_fetch.partitions;
                 rd_kafka_fetch_pos_t pos = {RD_KAFKA_OFFSET_INVALID, -1};
-                rd_kafka_toppar_lookup_t *lookup =
-                    rko->rko_u.offset_fetch.lookup;
-                rd_bool_t current;
 
                 rktp = rd_kafka_topic_partition_get_toppar(
                     rk, &offsets->elems[0], rd_true /*create-on-miss*/);
-
-                /* Only the partition's selected Stored lookup, for its
-                 * applied version, may start, retry or reset. */
-                rd_kafka_toppar_lock(rktp);
-                current = lookup && rktp->rktp_offset_lookup == lookup &&
-                          lookup->version == rktp->rktp_op_version &&
-                          rktp->rktp_fetch_state ==
-                              RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT;
-                if (current)
-                        rktp->rktp_offset_lookup = NULL;
-                rd_kafka_toppar_unlock(rktp);
-                if (!current) {
-                        rd_kafka_dbg(
-                            rk, TOPIC, "OFFSET",
-                            "%.*s [%" PRId32
-                            "]: ignoring OffsetFetch reply for a replaced "
-                            "Stored lookup",
-                            RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
-                            rktp->rktp_partition);
-                        rd_kafka_toppar_destroy(rktp); /* get_toppar() */
-                        break;
-                }
 
                 if (!rko->rko_err) {
                         /* Request succeeded but per-partition might have failed
