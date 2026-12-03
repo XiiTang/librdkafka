@@ -48,6 +48,8 @@ static rd_kafka_t *record_consumer(const char *bootstrap,
         test_conf_set(conf, "enable.auto.commit", "false");
         test_conf_set(conf, "enable.auto.offset.store", "false");
         test_conf_set(conf, "auto.offset.reset", reset);
+        if (!strcmp(group, "fatal-assign"))
+                test_conf_set(conf, "group.instance.id", "fatal-assign-1");
         rk       = test_create_consumer(group, NULL, conf, NULL);
         *records = rd_kafka_queue_get_consumer_records(rk);
         return rk;
@@ -314,6 +316,8 @@ static void test_assign_substituted_by_fatal(void) {
         SUB_TEST_QUICK();
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(cluster, topic, 2, 1));
         rk   = record_consumer(bootstrap, "fatal-assign", "earliest", &records);
+        /* librdkafka reads a fatal error only on clients that can raise
+         * one: a static member is such a consumer. */
         list = rd_kafka_topic_partition_list_new(2);
         rd_kafka_topic_partition_list_add(list, topic, 0)->offset = 0;
         rd_kafka_topic_partition_list_add(list, topic, 1)->offset = 0;
