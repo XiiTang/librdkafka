@@ -758,3 +758,17 @@ driver (`src/protocols/kafka/runtime.rs`); its wire regressions
 `kafka_batch_refused_stored_seek_keeps_queued_records` and
 `kafka_batch_assign_substituted_by_fatal_keeps_the_end` fail without them.
 
+Evidence, Linux x86-64, Debug static build (code identical to the tested
+`ef8711f4`): pool run `rt-810c4d6a0a404ec8962e31e50b7ab6f3` passed `0000`,
+`0104`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148`, `0160` and
+`0161` under the classic protocol; `rt-b5c167dce09244dcaf45edf71505caf5`
+passed `0000`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148` and
+`0161` under the consumer protocol; `rt-93f1c517b7a141e9a4abf710b1f3d097`
+passed `0015`, `0029`, `0034` and upstream `0137` against a Kafka 4.3.1
+broker under both protocols. The `0161` migration subtest fails without the
+Fetch reset fix (`rt-2a12783e6c934ba6846af9f6953366f6`, at `6e40518f`). Two
+consumer-protocol failures occur on the unpatched base `a24ab676` the same
+way and are not caused by these patches: `0104` "with follower down" close
+timeout (Boundless #450) and `0160` `test_cache_regex_subscription` timeout
+(Boundless #1676). Boundless's Kafka module with real peers passed 270 tests
+including its kafka-2 regressions (`rt-72c3b79623e245e8981824b98e26c2be`).
