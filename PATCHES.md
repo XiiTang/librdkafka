@@ -678,8 +678,9 @@ paths below changed there except the stock batch progress fix.
 
 Each patch here has a test that fails without it. Earlier kafka-2 patches for
 ListOffsets lookup selection, leader-epoch validation selection, assignment
-OffsetFetch settlement and the legacy Stored lookup had no such evidence and
-were reverted; those paths are upstream's again. Boundless documents the
+OffsetFetch settlement, the legacy Stored lookup and application progress
+booked under the partition lock had no such evidence and were reverted; those
+paths are upstream's again (with #5213 below). Boundless documents the
 weaker result that follows (a pending `assign(END)` lookup can undo a Seek,
 upstream confluentinc/librdkafka#5698) in its Kafka integration guide.
 
@@ -688,13 +689,6 @@ cherry-picked unchanged with its `0137-barrier_batch_consume` EOF test: batch
 consume books progress only for a successful `RD_KAFKA_OP_FETCH`, so an error
 notice (EOF, either reset notice) no longer advances the application position.
 Only its CHANGELOG hunk was dropped.
-
-**Application progress only for current-version records**
-(`rd_kafka_fetch_op_app_progress`). Upstream reads the record's version
-outside the partition lock when it books progress; a Seek applied between the
-dequeue version check and the booking moved the new position back. Here the
-check and the write happen under the partition lock, and the batch paths book
-only a position that advances.
 
 **A Stored Seek is refused before a version is issued.** Upstream also refuses
 `RD_KAFKA_OFFSET_STORED` with `_INVALID_ARG`, but in the Seek handler
@@ -764,20 +758,3 @@ driver (`src/protocols/kafka/runtime.rs`); its wire regressions
 `kafka_batch_refused_stored_seek_keeps_queued_records` and
 `kafka_batch_assign_substituted_by_fatal_keeps_the_end` fail without them.
 
-Evidence, Linux x86-64, Debug static build (code identical to the tested
-`241f924a`): pool run `rt-9f34f7a37db245399a8274d58c283fde` passed `0000`,
-`0104`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148`, `0160` and
-`0161` under the classic protocol; `rt-c0f4c6741bf84c5aa36bad5a96c8c68b`
-passed `0000`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148` and
-`0161` under the consumer protocol; `rt-e9c758829fd54d688e13cb33e33ea22d`
-passed `0015`, `0029`, `0034` and upstream `0137` against a Kafka 4.3.1
-broker under both protocols. The `0161` migration subtest fails without the
-Fetch reset fix (`rt-2a12783e6c934ba6846af9f6953366f6`, at `6e40518f`). Two
-consumer-protocol failures occur on the unpatched base `a24ab676` the same
-way and are not caused by these patches: `0104` "with follower down" close
-timeout (`rt-fbe001cced5e4451bac244513c457e93`, again in
-`rt-a3b9c8a922b74290a420df17c529c7e0`) and `0160`
-`test_cache_regex_subscription` timeout (`rt-fad0348cc16047febd3489c13ea9200d`,
-again in `rt-b00f6784643d41b4a7685c5831c8c732`, whose other `0160` subtests
-pass). Boundless's Kafka module with real peers passed 270 tests including its
-kafka-2 regressions (`rt-732201b825a6474fa600184e44cb38a1`).
