@@ -67,8 +67,8 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         rd_kafka_error_t *error;
         rd_kafka_conf_t *conf;
         rd_kafka_t *rk;
-        int64_t assigned, offset;
-        int i;
+        int64_t sent, offset, deadline;
+        int i, seen = 0;
 
         TEST_SKIP_MOCK_CLUSTER(0);
         cluster = test_mock_cluster_new(1, &bootstrap);
@@ -89,9 +89,26 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         list = rd_kafka_topic_partition_list_new(1);
         rd_kafka_topic_partition_list_add(list, topic, 0)->offset =
             RD_KAFKA_OFFSET_END;
-        assigned = test_clock();
+        rd_kafka_mock_start_request_tracking(cluster);
         TEST_CALL_ERR__(rd_kafka_assign(rk, list));
-        rd_usleep(300 * 1000, NULL); /* ListOffsets(END) in flight */
+
+        /* Seek once the broker has received ListOffsets(END). */
+        deadline = test_clock() + 10 * 1000 * 1000;
+        while (!seen && test_clock() < deadline) {
+                rd_kafka_mock_request_t **requests;
+                size_t cnt, j;
+                rd_usleep(10 * 1000, NULL);
+                requests = rd_kafka_mock_get_requests(cluster, &cnt);
+                for (j = 0; j < cnt; j++)
+                        if (rd_kafka_mock_request_api_key(requests[j]) ==
+                            RD_KAFKAP_ListOffsets)
+                                seen = 1;
+                rd_kafka_mock_request_destroy_array(requests, cnt);
+        }
+        rd_kafka_mock_stop_request_tracking(cluster);
+        TEST_ASSERT(seen, "no ListOffsets request");
+        sent = test_clock();
+        rd_usleep(100 * 1000, NULL);
 
         list->elems[0].offset = 0;
         error = rd_kafka_seek_partitions(rk, list, 5000);
@@ -112,7 +129,7 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         /* The outdated END reply arrives at ~1s and stops fetching until
          * the END query is repeated at ~1.5s. Produce offset 5 in that
          * window, and offset 6 later. */
-        rd_usleep((int)(assigned + 1250 * 1000 - test_clock()), NULL);
+        rd_usleep((int)(sent + 1250 * 1000 - test_clock()), NULL);
         test_produce_msgs_easy_v(topic, test_id_generate(), 0, 5, 1, 16,
                                  "bootstrap.servers", bootstrap, NULL);
         rd_usleep(1500 * 1000, NULL);
