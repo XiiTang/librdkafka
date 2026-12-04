@@ -29,13 +29,35 @@
 /**
  * Reproduction for confluentinc/librdkafka#5698: a seek() that lands while
  * the ListOffsets lookup of assign(OFFSET_END) is in flight is undone when
- * the outdated reply re-arms the END query.
+ * the outdated reply re-arms the END query. Fetching stops until that query
+ * returns, and the partition then jumps to the log end: a record produced
+ * in between is never delivered.
  *
- * Expected: after seek(0) the first record consumed is offset 0.
+ * Expected: after seek(0), offsets 0..5 are consumed in order.
  */
 
 #include "test.h"
 #include "../src/rdkafka_protocol.h"
+
+static int64_t next_offset(rd_kafka_t *rk, int timeout_ms) {
+        int64_t deadline = test_clock() + (int64_t)timeout_ms * 1000;
+        while (test_clock() < deadline) {
+                rd_kafka_message_t *rkm = rd_kafka_consumer_poll(rk, 100);
+                int64_t offset;
+                if (!rkm)
+                        continue;
+                if (rkm->err) {
+                        TEST_SAY("consumer error: %s\n",
+                                 rd_kafka_message_errstr(rkm));
+                        rd_kafka_message_destroy(rkm);
+                        continue;
+                }
+                offset = rkm->offset;
+                rd_kafka_message_destroy(rkm);
+                return offset;
+        }
+        return -1;
+}
 
 int main_0199_seek_during_end_lookup(int argc, char **argv) {
         const char *bootstrap;
@@ -43,10 +65,10 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         rd_kafka_mock_cluster_t *cluster;
         rd_kafka_topic_partition_list_t *list;
         rd_kafka_error_t *error;
-        rd_kafka_message_t *rkm;
         rd_kafka_conf_t *conf;
         rd_kafka_t *rk;
-        int64_t first = -1, deadline;
+        int64_t assigned, offset;
+        int i;
 
         TEST_SKIP_MOCK_CLUSTER(0);
         cluster = test_mock_cluster_new(1, &bootstrap);
@@ -59,19 +81,15 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         test_conf_set(conf, "enable.auto.commit", "false");
         rk = test_create_consumer("seek-during-end-lookup", NULL, conf, NULL);
 
-        /* The END lookup's reply takes 1s; the first Fetch after the seek
-         * takes 2s, so it is still outstanding when the lookup is
-         * repeated. */
+        /* The ListOffsets(END) reply of the assignment takes 1s. */
         TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
             cluster, 1, RD_KAFKAP_ListOffsets, 1, RD_KAFKA_RESP_ERR_NO_ERROR,
             1000));
-        TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
-            cluster, 1, RD_KAFKAP_Fetch, 1, RD_KAFKA_RESP_ERR_NO_ERROR,
-            2000));
 
         list = rd_kafka_topic_partition_list_new(1);
         rd_kafka_topic_partition_list_add(list, topic, 0)->offset =
             RD_KAFKA_OFFSET_END;
+        assigned = test_clock();
         TEST_CALL_ERR__(rd_kafka_assign(rk, list));
         rd_usleep(300 * 1000, NULL); /* ListOffsets(END) in flight */
 
@@ -84,28 +102,29 @@ int main_0199_seek_during_end_lookup(int argc, char **argv) {
         rd_kafka_topic_partition_list_destroy(list);
         TEST_SAY("seek(0) succeeded while ListOffsets(END) was in flight\n");
 
-        /* A record produced after the lookup was repeated. */
-        rd_usleep(3000 * 1000, NULL);
+        for (i = 0; i < 5; i++) {
+                offset = next_offset(rk, 5000);
+                TEST_ASSERT(offset == i, "expected offset %d, got %" PRId64,
+                            i, offset);
+        }
+        TEST_SAY("consumed offsets 0..4 after seek(0)\n");
+
+        /* The outdated END reply arrives at ~1s and stops fetching until
+         * the END query is repeated at ~1.5s. Produce offset 5 in that
+         * window, and offset 6 later. */
+        rd_usleep((int)(assigned + 1250 * 1000 - test_clock()), NULL);
         test_produce_msgs_easy_v(topic, test_id_generate(), 0, 5, 1, 16,
                                  "bootstrap.servers", bootstrap, NULL);
+        rd_usleep(1500 * 1000, NULL);
+        test_produce_msgs_easy_v(topic, test_id_generate(), 0, 6, 1, 16,
+                                 "bootstrap.servers", bootstrap, NULL);
 
-        deadline = test_clock() + 10 * 1000 * 1000;
-        while (first < 0 && test_clock() < deadline) {
-                rkm = rd_kafka_consumer_poll(rk, 500);
-                if (!rkm)
-                        continue;
-                if (!rkm->err)
-                        first = rkm->offset;
-                else
-                        TEST_SAY("consumer error: %s\n",
-                                 rd_kafka_message_errstr(rkm));
-                rd_kafka_message_destroy(rkm);
-        }
-        TEST_SAY("first record after seek(0): offset %" PRId64 "\n", first);
-        TEST_ASSERT(first == 0,
-                    "seek(0) was undone: the first record consumed is offset "
-                    "%" PRId64 ", records 0..%" PRId64 " were skipped",
-                    first, first - 1);
+        offset = next_offset(rk, 5000);
+        TEST_SAY("next record after offset 4: offset %" PRId64 "\n", offset);
+        TEST_ASSERT(offset == 5,
+                    "seek(0) was undone by the outdated END lookup: offset "
+                    "%" PRId64 " follows offset 4",
+                    offset);
 
         rd_kafka_destroy(rk);
         test_mock_cluster_destroy(cluster);
