@@ -1063,5 +1063,19 @@ rd_kafka_op_res_t rd_kafka_op_handle(rd_kafka_t *rk,
  * @locks rktp_lock and rk_lock MUST NOT be held
  */
 void rd_kafka_fetch_op_app_prepare(rd_kafka_t *rk, rd_kafka_op_t *rko) {
-        rd_kafka_fetch_op_app_progress(rk, rko, rd_false /*not monotone*/);
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_fetch_pos_t pos;
+
+        if (unlikely(rko->rko_type != RD_KAFKA_OP_FETCH || rko->rko_err))
+                return;
+
+        rktp = rko->rko_rktp;
+
+        if (unlikely(!rk))
+                rk = rktp->rktp_rkt->rkt_rk;
+
+        pos.offset       = rko->rko_u.fetch.rkm.rkm_rkmessage.offset + 1;
+        pos.leader_epoch = rko->rko_u.fetch.rkm.rkm_u.consumer.leader_epoch;
+
+        rd_kafka_update_app_pos(rk, rktp, pos, RD_DO_LOCK);
 }

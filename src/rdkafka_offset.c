@@ -1622,44 +1622,6 @@ void rd_kafka_offset_store_init(rd_kafka_toppar_t *rktp) {
 
 
 /**
- * @brief Book application progress for a record op passed to the
- *        application: its offset + 1 and leader epoch become the partition's
- *        application position (and stored offset with auto-store).
- *
- * The single progress check for every consumer path: only a successful
- * record (or consumed control record) fetched at the partition's current
- * applied op version counts. Error notices, EOF and records taken before a
- * Seek, start, stop or Pause applied are not progress of the current
- * position. The check and the write share the partition lock.
- *
- * @param monotone Only advance (batch aggregation), never move back.
- *
- * @locks rktp_lock MUST NOT be held
- */
-void rd_kafka_fetch_op_app_progress(rd_kafka_t *rk,
-                                    rd_kafka_op_t *rko,
-                                    rd_bool_t monotone) {
-        rd_kafka_toppar_t *rktp = rko->rko_rktp;
-        rd_kafka_fetch_pos_t pos;
-
-        if (unlikely(!rktp || rko->rko_type != RD_KAFKA_OP_FETCH ||
-                     rko->rko_err))
-                return;
-
-        pos = RD_KAFKA_FETCH_POS(
-            rko->rko_u.fetch.rkm.rkm_rkmessage.offset + 1,
-            rko->rko_u.fetch.rkm.rkm_u.consumer.leader_epoch);
-
-        rd_kafka_toppar_lock(rktp);
-        if (rko->rko_version >= rktp->rktp_op_version &&
-            (!monotone || rd_kafka_fetch_pos_cmp(&pos, &rktp->rktp_app_pos) > 0))
-                rd_kafka_update_app_pos(rk ? rk : rktp->rktp_rkt->rkt_rk, rktp,
-                                        pos, RD_DONT_LOCK);
-        rd_kafka_toppar_unlock(rktp);
-}
-
-
-/**
  * Update toppar app_pos and store_offset (if enabled) to the provided
  * offset and epoch.
  */
