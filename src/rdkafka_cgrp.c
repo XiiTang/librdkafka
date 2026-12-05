@@ -3337,11 +3337,9 @@ void rd_kafka_cgrp_handle_ConsumerGroupHeartbeat(rd_kafka_t *rk,
             rkcg->rkcg_join_state == RD_KAFKA_CGRP_JOIN_STATE_STEADY) {
                 /* TODO: Check if this should be done only for the steady state?
                  */
-                /* Clear the gate first: the Stored submitter waits for
-                 * it. */
+                rd_kafka_assignment_serve(rk);
                 rkcg->rkcg_consumer_flags &=
                     ~RD_KAFKA_CGRP_CONSUMER_F_SERVE_PENDING;
-                rd_kafka_assignment_serve(rk);
         }
 
         if (rkcg->rkcg_next_target_assignment) {

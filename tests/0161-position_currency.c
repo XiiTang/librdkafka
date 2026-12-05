@@ -35,6 +35,8 @@
 #include "../src/rdkafka_int.h"
 #include "../src/rdkafka_partition.h"
 #include "../src/rdkafka_protocol.h"
+#include "../src/rdkafka_broker.h"
+#include "../src/rdkafka_topic.h"
 
 static rd_kafka_t *record_consumer(const char *bootstrap,
                                    const char *group,
@@ -255,41 +257,99 @@ static void test_terminal_reset_recovery(rd_bool_t pause_first) {
         SUB_TEST_PASS();
 }
 
+static rd_atomic32_t main_blocked;
+static rd_atomic32_t main_release;
+
+/** Holds the main thread, and so the partition's queued ops, until
+ *  main_release is set. */
+static rd_kafka_op_res_t
+block_main_thread(rd_kafka_t *rk, rd_kafka_q_t *rkq, rd_kafka_op_t *rko) {
+        rd_atomic32_set(&main_blocked, 1);
+        while (!rd_atomic32_get(&main_release))
+                rd_usleep(10 * 1000, NULL);
+        return RD_KAFKA_OP_RES_HANDLED;
+}
+
 /**
- * A reset to the beginning queries the current leader instead of reusing
- * the log start cached from an earlier Fetch.
+ * A definitive out-of-range Fetch reset belongs to its applied position
+ * also when the partition migrates to another broker before the main
+ * thread applies it: the new broker does not fetch at that version
+ * meanwhile, and the reset policy then applies. Discarding it would
+ * restart from the original start offset and deliver records again.
  */
-static void test_beginning_queries_leader(void) {
+static void test_fetch_reset_survives_migration(void) {
         const char *bootstrap;
-        const char *topic = "beginning-leader";
-        rd_kafka_mock_cluster_t *cluster = test_mock_cluster_new(1, &bootstrap);
+        const char *topic = "reset-migration";
+        rd_kafka_mock_cluster_t *cluster = test_mock_cluster_new(2, &bootstrap);
         rd_kafka_queue_t *records;
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_broker_t *rkb2;
         rd_kafka_t *rk;
-        size_t cnt;
-        rd_kafka_mock_request_t **requests;
-        size_t i, list_offsets = 0;
+        int64_t deadline;
+        int32_t pending = 0;
+        rd_bool_t migrated = rd_false;
 
         SUB_TEST_QUICK();
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(cluster, topic, 1, 1));
-        test_produce_msgs_easy_v(topic, test_id_generate(), 0, 0, 2, 16,
+        TEST_CALL_ERR__(rd_kafka_mock_partition_set_leader(cluster, topic, 0,
+                                                           1));
+        test_produce_msgs_easy_v(topic, test_id_generate(), 0, 0, 3, 16,
                                  "bootstrap.servers", bootstrap, NULL);
-        rk = record_consumer(bootstrap, "beginning-leader", "earliest",
-                             &records);
-        assign_at(rk, topic, 0, 1);
-        TEST_ASSERT(next_event(records) == 1, "expected offset 1");
-
-        rd_kafka_mock_start_request_tracking(cluster);
-        assign_at(rk, topic, 0, RD_KAFKA_OFFSET_BEGINNING);
+        rk = record_consumer(bootstrap, "reset-migration", "error", &records);
+        assign_at(rk, topic, 0, 0);
         TEST_ASSERT(next_event(records) == 0, "expected offset 0");
-        requests = rd_kafka_mock_get_requests(cluster, &cnt);
-        for (i = 0; i < cnt; i++)
-                if (rd_kafka_mock_request_api_key(requests[i]) ==
-                    RD_KAFKAP_ListOffsets)
-                        list_offsets++;
-        rd_kafka_mock_request_destroy_array(requests, cnt);
-        rd_kafka_mock_stop_request_tracking(cluster);
-        TEST_ASSERT(list_offsets >= 1,
-                    "Beginning resolved without a ListOffsets request");
+        TEST_ASSERT(next_event(records) == 1, "expected offset 1");
+        TEST_ASSERT(next_event(records) == 2, "expected offset 2");
+
+        rd_atomic32_init(&main_blocked, 0);
+        rd_atomic32_init(&main_release, 0);
+        rd_kafka_q_enq(rk->rk_ops, rd_kafka_op_new_cb(rk, RD_KAFKA_OP_BARRIER,
+                                                      block_main_thread));
+        deadline = test_clock() + 20 * 1000 * 1000;
+        while (!rd_atomic32_get(&main_blocked) && test_clock() < deadline)
+                rd_usleep(10 * 1000, NULL);
+        TEST_ASSERT(rd_atomic32_get(&main_blocked), "main thread not held");
+
+        /* The next Fetch at offset 3 is out of range: its reset op is
+         * queued behind the held main thread. */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
+            cluster, 1, RD_KAFKAP_Fetch, 1,
+            RD_KAFKA_RESP_ERR_OFFSET_OUT_OF_RANGE, 0));
+        rktp = rd_kafka_toppar_get2(rk, topic, 0, 0, 0);
+        TEST_ASSERT(rktp, "%s [0] has no handle", topic);
+        while (!pending && test_clock() < deadline) {
+                rd_usleep(10 * 1000, NULL);
+                rd_kafka_toppar_lock(rktp);
+                pending = rktp->rktp_fetch_reset_version;
+                rd_kafka_toppar_unlock(rktp);
+        }
+        TEST_ASSERT(pending, "no out-of-range reset was handed off");
+
+        /* The leader moves to broker 2 before the reset is applied. */
+        TEST_CALL_ERR__(rd_kafka_mock_partition_set_leader(cluster, topic, 0,
+                                                           2));
+        rkb2 = rd_kafka_broker_find_by_nodeid(rk, 2);
+        TEST_ASSERT(rkb2, "broker 2 unknown");
+        rd_kafka_toppar_lock(rktp);
+        rd_kafka_toppar_broker_update(rktp, 2, rkb2, "test leader change");
+        rd_kafka_toppar_unlock(rktp);
+        while (!migrated && test_clock() < deadline) {
+                rd_usleep(10 * 1000, NULL);
+                rd_kafka_toppar_lock(rktp);
+                migrated = rktp->rktp_broker == rkb2;
+                rd_kafka_toppar_unlock(rktp);
+        }
+        TEST_ASSERT(migrated, "the partition did not migrate to broker 2");
+        /* Give broker 2 the chance to fetch at the old version. */
+        rd_usleep(500 * 1000, NULL);
+        rd_kafka_broker_destroy(rkb2);
+        rd_kafka_toppar_destroy(rktp);
+
+        rd_atomic32_set(&main_release, 1);
+        TEST_ASSERT(next_event(records) ==
+                        NOTICE(RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET),
+                    "the reset was discarded and records were delivered "
+                    "again");
 
         rd_kafka_queue_destroy(records);
         rd_kafka_destroy_flags(rk, RD_KAFKA_DESTROY_F_NO_CONSUMER_CLOSE);
@@ -392,14 +452,15 @@ static void test_tail_resolved_once(void) {
         assign_at(rk, topic, 0, RD_KAFKA_OFFSET_TAIL(2));
         TEST_ASSERT(next_event(records) == 3, "Tail(2) of 5 starts at 3");
 
-        /* An absolute validated position after a Tail start. */
+        /* An absolute position after a Tail start. Counting it back again
+         * would start at 2. */
         list = rd_kafka_topic_partition_list_new(1);
-        rd_kafka_topic_partition_list_add(list, topic, 0)->offset = 0;
+        rd_kafka_topic_partition_list_add(list, topic, 0)->offset = 4;
         error = rd_kafka_seek_partitions(rk, list, 5000);
         TEST_ASSERT(!error && list->elems[0].err == RD_KAFKA_RESP_ERR_NO_ERROR,
                     "seek: %s", error ? rd_kafka_error_string(error) : "");
         rd_kafka_topic_partition_list_destroy(list);
-        TEST_ASSERT(next_event(records) == 0,
+        TEST_ASSERT(next_event(records) == 4,
                     "an absolute position was counted back from the end");
 
         rd_kafka_queue_destroy(records);
@@ -414,7 +475,7 @@ int main_0161_position_currency(int argc, char **argv) {
         test_stored_seek_refused();
         test_terminal_reset_recovery(rd_true);
         test_terminal_reset_recovery(rd_false);
-        test_beginning_queries_leader();
+        test_fetch_reset_survives_migration();
         test_assign_substituted_by_fatal();
         test_tail_resolved_once();
 

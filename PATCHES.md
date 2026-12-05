@@ -3,8 +3,8 @@
 Base release 2.16.0 includes the cluster ID copy, atomic and OIDC build
 paths, timer snapshot, consumer heartbeat handling and FETCH_STOP guard.
 Retain the full-width atomic regression and the coordinator deadline timer.
-The position-version and record progress checkpoints apply to ordinary
-consumer Fetch. Preserve the release's separate ShareFetch ownership.
+The retained Fetch position checks apply to ordinary consumer Fetch.
+ShareFetch uses the release's own receive path.
 
 A destroy with `RD_KAFKA_DESTROY_F_NO_CONSUMER_CLOSE` ends the commits waiting
 for a group coordinator at once instead of `session.timeout.ms` after
@@ -664,31 +664,31 @@ checks the timestamps on consumed records and the original delivery reports.
 
 ## Boundless #1072, #1073, #1616: position currency (kafka-2)
 
-Base: `a24ab676` on `boundless` (2.12.1 with the patches above). Compared with
-upstream releases v2.12.1 through v2.16.0 and master `52d97b8d`; none of the
-paths below changed there except the stock batch progress fix.
+Originally based on `a24ab676` (2.12.1). The release rebuild carries the
+position changes in `b6f3559b` onto 2.16.0, including the same four
+replaced-lookup and application-progress removals.
 
-**Upstream #5213, taken as written.** `7afc6ca6` (released in v2.13.2) is
-cherry-picked unchanged with its `0137-barrier_batch_consume` EOF test: batch
-consume books progress only for a successful `RD_KAFKA_OP_FETCH`, so an error
-notice (EOF, either reset notice) no longer advances the application position.
-Only its CHANGELOG hunk was dropped.
+Each patch here has a test that fails without it. Earlier kafka-2 patches for
+ListOffsets lookup selection, leader-epoch validation selection, assignment
+OffsetFetch settlement, the legacy Stored lookup and application progress
+booked under the partition lock had no such evidence and were reverted; those
+paths are upstream's again (with #5213 below). Boundless documents the
+weaker result that follows (a pending `assign(END)` lookup can undo a Seek,
+upstream confluentinc/librdkafka#5698) in its Kafka integration guide.
 
-**Application progress only for current-version records**
-(`rd_kafka_fetch_op_app_progress`). Upstream reads the record's version
-outside the partition lock when it books progress; a Seek applied between the
-dequeue version check and the booking moved the new position back. Here the
-check and the write happen under the partition lock, and the batch paths book
-only a position that advances.
+**Upstream #5213.** Release 2.16.0 contains `7afc6ca6` and its
+`0137-barrier_batch_consume` EOF test. Batch consume books progress only for
+a successful `RD_KAFKA_OP_FETCH`. An EOF or reset notice leaves it unchanged.
 
-**A Stored Seek is refused before a version is issued.** Upstream issues the
-barrier and then resolves Stored in the handler through OffsetFetch, so even a
-Seek it cannot honour discards the queued records of the unchanged position
-(Boundless #1073). `rd_kafka_toppar_op_seek` now answers `_INVALID_ARG` for
-`RD_KAFKA_OFFSET_STORED` and destroys the reply queue; no handler path remains.
-Error path compared with upstream: upstream's handler answered Stored through
-the same reply queue after its OffsetFetch; the refusal replaces that answer
-on the same reply queue contract, and sibling rows of a list Seek are applied.
+**A Stored Seek is refused before a version is issued.** Upstream also refuses
+`RD_KAFKA_OFFSET_STORED` with `_INVALID_ARG`, but in the Seek handler
+(`rd_kafka_toppar_seek`), after `rd_kafka_toppar_op_seek` has issued the new
+version barrier. The refused Seek therefore still makes dequeue discard the
+queued records of the unchanged position (Boundless #1073). The check moves
+into `rd_kafka_toppar_op_seek`, before the barrier; it destroys the reply
+queue and returns the same `_INVALID_ARG`. Error path compared with upstream:
+the same code reaches the caller, now as the submission result instead of the
+handler's reply; sibling rows of a list Seek are still applied.
 
 **Terminal offset reset stays recoverable.** With `auto.offset.reset=error`
 upstream leaves the partition in `NONE` with an error notice that a later
@@ -708,51 +708,22 @@ decoded but publishes records, moves the cursor and starts an
 backoff branches act on a stale reply. The selected request buffer
 (`rktp_fetch_request`) is recorded at Fetch build; `rd_kafka_toppar_fetch_current`
 is the one check, and `rd_kafka_toppar_fetch_publish` the final handoff for
-both queues. An out-of-range reset is a callback op holding the request buffer
-and applied only if it is still the selected request at the applied version;
-its `_DESTROY` releases the buffer before any partition lock. Retry/backoff:
-upstream backs off the partition for any error reply; a stale reply here does
-not back off the current position.
+both queues. A definitive out-of-range reset is taken only from a current
+reply; it is a callback op carrying its applied version, and
+`rktp_fetch_reset_version` keeps the partition from fetching at that version
+until the op is applied. A migration does not discard it, so it is applied by
+version alone, as upstream always applies the reset (an earlier revision
+dropped it on migration and restarted from the original start offset).
+Retry/backoff: upstream backs off the partition for any error reply; a stale
+reply here does not back off the current position.
 
-**ListOffsets lookups settle only for the selected request; Tail resolves
-once.** Upstream's ListOffsets reply handler retries or refreshes on errors
-even when a newer lookup replaced it, and subtracts the Tail count in
-`rd_kafka_toppar_next_offset_handle`, so an absolute position reached later
-(a truncation correction, a Stored row) was counted back again. The lookup
-context (`rktp_offset_lookup`) is the selection; a stale reply only frees its
-context, with no retry or refresh (upstream retries it). Tail arithmetic moves
-into the reply settlement from the original selector. The cached log-start
-shortcut for `BEGINNING` (upstream still has it) is removed: earliest asks the
-current leader. The offset-query timer acts only in `OFFSET_QUERY`.
-
-**Leader-epoch validation replies act only on the selected validation.**
-Upstream's `OffsetForLeaderEpoch` callback uses a partition flag and applies a
-truncation Seek with version zero, which no fence can reject. The request
-context (`rktp_validation_request`) carries version, position and leader; the
-callback handles `_DESTROY` first and settles only the selected request. A
-truncation correction reserves the next version with `rd_atomic32_cas`, so a
-later issued op wins. Pause/Resume re-arm a pending lookup or validation after
-their version bump (upstream lets the bump orphan them). Retry: a non-current
-reply is dropped instead of retried.
-
-**Assignment OffsetFetch settles every eligible key once.** Upstream allows
-one outstanding query only while `.queried` is non-empty, writes
-`rktp_committed_pos` while decoding, starts an omitted key from its copied
-default (`INVALID`, read as "no commit") and handles stale member epoch only
-for some list shapes. Here a `query_live` flag holds the slot through retries;
-`.queried` holds the eligible keys with their applied op versions; at final
-completion each still-eligible key gets a checked start, a new Stored lookup
-(stale member epoch, behind the heartbeat gate; an unstable commit when the
-assignment changed) or a refusal with its actual error (`_BAD_MSG` for a key
-the reply omitted). A reply with no eligible key emits nothing. Compared with
-upstream's retry path: the in-buffer retry for an unchanged assignment is
-kept; open upstream PR #5589 (coordinator failover requeue) is not merged
-and is not taken.
-
-**Legacy Stored OffsetFetch.** The per-partition broker Stored lookup carries
-its lookup context through the request; only the selected lookup at the
-applied version may start, retry or reset, and a row the reply omitted is
-`_BAD_MSG` instead of the copied default.
+**Tail is counted back once.** Upstream subtracts the Tail count in
+`rd_kafka_toppar_next_offset_handle` whenever the partition's query position
+is a Tail selector, so an absolute position installed later (a leader-epoch
+truncation correction, an absolute Seek) is counted back again. The
+subtraction moves into `rd_kafka_toppar_handle_Offset`, where the ListOffsets
+reply for that selector is applied; every other position is installed as
+given.
 
 **A forced clear refuses a replaced assignment change.** Under a fatal error
 or termination upstream turns every assign call into a full unassign and
@@ -767,25 +738,27 @@ performs, keeps its success: the revoke callback of a closing cooperative
 consumer (upstream 0029, 0117, 0147, 0139 under the consumer protocol).
 
 Tests: `tests/0161-position_currency.c` (Stored Seek refusal incl. legacy API
-and mixed rows, terminal reset recovery with and without Pause/Resume, earliest
-queries the leader, forced-clear assignment results incl. a matching
-`incremental_unassign()`, Tail resolved once);
-upstream `0137` for #5213. Boundless drives the stale-reply paths through its
-own wire relay regressions.
+and mixed rows, terminal reset recovery with and without Pause/Resume, a Fetch
+reset held across a migration, forced-clear assignment results incl. a
+matching `incremental_unassign()`, Tail counted back once after an absolute
+Seek); upstream `0137` for #5213. Boundless relies on these through its Kafka
+driver (`src/protocols/kafka/runtime.rs`); its wire regressions
+`kafka_batch_old_fetch_error_keeps_replacement_assignment`,
+`kafka_batch_tail_start_keeps_the_absolute_epoch_correction`,
+`kafka_batch_refused_stored_seek_keeps_queued_records` and
+`kafka_batch_assign_substituted_by_fatal_keeps_the_end` fail without them.
 
-Evidence, Linux x86-64, Debug static build, classic and consumer group
-protocols (tree of this branch's tip; code identical to the tested
-`eb46d645`): pool run `rt-fab07b3d1cc34b0e83066079e2b96167` passed `0117`,
-`0139`, `0147` (consumer only) and `0161` under both protocols;
-`rt-a43b0d0bde734f229a88b32ab2236989` passed `0029` against a Kafka 4.3.1
-broker under both protocols; `rt-3cd4443de7b1455da861eb4650eee4f0` passed
-`0015`, `0034`, `0034_mock` and upstream `0137`; `rt-953079e40be84cd8940f6b8e50ae691d`
-and `rt-9fe17d1b861741be976795d4f4614d9b` passed `0104`, `0143`, `0145`,
-`0146`, `0148` and `0160` (13 subtests) classic, and `0143`/`0145`/`0146`/`0148`
-consumer. Two consumer-protocol failures occur on the unpatched base
-`a24ab676` the same way and are not caused by these patches: `0104` "with
-follower down" close timeout (`rt-fbe001cced5e4451bac244513c457e93`) and
-`0160` `test_cache_regex_subscription` timeout
-(`rt-fad0348cc16047febd3489c13ea9200d`). Boundless's Kafka module with real
-peers passed 270 tests including its kafka-2 regressions on Windows
-(`rt-93bec61202994a58a3d6c3d104aa690a`).
+Evidence, Linux x86-64, Debug static build (code identical to the tested
+`ef8711f4`): pool run `rt-810c4d6a0a404ec8962e31e50b7ab6f3` passed `0000`,
+`0104`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148`, `0160` and
+`0161` under the classic protocol; `rt-b5c167dce09244dcaf45edf71505caf5`
+passed `0000`, `0117`, `0139`, `0143`, `0145`, `0146`, `0147`, `0148` and
+`0161` under the consumer protocol; `rt-93f1c517b7a141e9a4abf710b1f3d097`
+passed `0015`, `0029`, `0034` and upstream `0137` against a Kafka 4.3.1
+broker under both protocols. The `0161` migration subtest fails without the
+Fetch reset fix (`rt-2a12783e6c934ba6846af9f6953366f6`, at `6e40518f`). Two
+consumer-protocol failures occur on the unpatched base `a24ab676` the same
+way and are not caused by these patches: `0104` "with follower down" close
+timeout (Boundless #450) and `0160` `test_cache_regex_subscription` timeout
+(Boundless #1676). Boundless's Kafka module with real peers passed 270 tests
+including its kafka-2 regressions (`rt-72c3b79623e245e8981824b98e26c2be`).

@@ -135,7 +135,6 @@ void rd_kafka_offset_reset_fetch(rd_kafka_toppar_t *rktp,
                                  rd_kafka_fetch_pos_t err_pos,
                                  rd_kafka_resp_err_t err,
                                  int32_t version,
-                                 rd_kafka_buf_t *request,
                                  const char *reason);
 void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                            int32_t broker_id,
@@ -144,16 +143,11 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                            const char *fmt,
                            ...) RD_FORMAT(printf, 5, 6);
 
-rd_bool_t rd_kafka_offset_validation_sent_to(const void *validation,
-                                             const rd_kafka_broker_t *rkb);
 void rd_kafka_offset_validate(rd_kafka_toppar_t *rktp, const char *fmt, ...)
     RD_FORMAT(printf, 2, 3);
 
 void rd_kafka_offset_query_tmr_cb(rd_kafka_timers_t *rkts, void *arg);
 
-void rd_kafka_fetch_op_app_progress(rd_kafka_t *rk,
-                                    rd_kafka_op_t *rko,
-                                    rd_bool_t monotone);
 void rd_kafka_update_app_pos(rd_kafka_t *rk,
                              rd_kafka_toppar_t *rktp,
                              rd_kafka_fetch_pos_t pos,

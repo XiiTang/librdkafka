@@ -365,10 +365,6 @@ struct rd_kafka_op_s {
                         /** Require stable (txn-commited) offsets */
                         rd_bool_t require_stable_offsets;
                         int do_free; /* free .partitions on destroy() */
-                        /** Legacy Stored lookup of a partition: its
-                         *  selected lookup context, owned by the op and
-                         *  carried to the reply. */
-                        void *lookup;
                 } offset_fetch;
 
                 struct {
@@ -463,10 +459,9 @@ struct rd_kafka_op_s {
                         rd_kafka_fetch_pos_t pos;
                         int32_t broker_id; /**< Originating broker, or -1 */
                         char *reason;
-                        /** Fetch reset: applied op version and owned
-                         *  reference to the originating request. */
+                        /** Fetch reset: applied op version it was
+                         *  taken at. */
                         int32_t version;
-                        rd_kafka_buf_t *request;
                 } offset_reset;
 
                 struct {

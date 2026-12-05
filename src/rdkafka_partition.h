@@ -419,20 +419,6 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
         rd_bool_t rktp_wait_stop; /**< Assignment-owned FETCH_STOP reply is
                                    *   outstanding. Updated under rktp_lock
                                    *   for the record publication check. */
-        const void *rktp_validation_request; /**< The selected
-                                              *   OffsetForLeaderEpoch
-                                              *   request context: set when
-                                              *   validation is armed,
-                                              *   settled by its reply. It is
-                                              *   the in-flight validation.
-                                              *   Identity only, not owned.
-                                              *   Protected by rktp_lock. */
-        const void *rktp_offset_lookup; /**< The selected logical
-                                         *   ListOffsets lookup context:
-                                         *   set when a lookup is armed,
-                                         *   settled by its reply. Identity
-                                         *   only, not owned. Protected by
-                                         *   rktp_lock. */
         const rd_kafka_buf_t *rktp_fetch_request; /**< The Fetch request
                                                     *   selected for this
                                                     *   partition's current
@@ -486,6 +472,8 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
 #define RD_KAFKA_TOPPAR_F_ASSIGNED                                             \
         0x2000 /**< Toppar is part of the consumer                             \
                 *   assignment. */
+#define RD_KAFKA_TOPPAR_F_VALIDATING                                           \
+        0x4000 /**< Toppar is currently requesting validation. */
 
         /*
          * Timers
@@ -716,15 +704,9 @@ rd_ts_t rd_kafka_broker_consumer_toppar_serve(rd_kafka_broker_t *rkb,
                                               rd_kafka_toppar_t *rktp);
 
 
-void rd_kafka_toppar_lookup_release(void *lookup);
 void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
-                                  rd_kafka_replyq_t replyq,
-                                  void *lookup);
+                                  rd_kafka_replyq_t replyq);
 
-rd_bool_t rd_kafka_toppar_seek_correction(rd_kafka_toppar_t *rktp,
-                                          rd_kafka_fetch_pos_t pos,
-                                          struct rd_kafka_op_head_s *removed);
-void rd_kafka_toppar_destroy_retired(struct rd_kafka_op_head_s *removed);
 void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                                     rd_kafka_fetch_pos_t query_pos,
                                     int backoff_ms);

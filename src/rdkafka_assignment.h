@@ -36,14 +36,8 @@ typedef struct rd_kafka_assignment_s {
         /** Partitions in need of action (subset of .all) */
         rd_kafka_topic_partition_list_t *pending;
         /** Partitions that are being queried for committed
-         * offsets (subset of .all): the keys still eligible for the
-         * outstanding query's answer. Each element's opaque holds the
-         * partition's applied op version at query time. */
+         * offsets (subset of .all) */
         rd_kafka_topic_partition_list_t *queried;
-        /** The one OffsetFetch query of the assignment is outstanding,
-         *  until its final completion (retries included), even when no
-         *  key is still eligible for its answer. */
-        rd_bool_t query_live;
         /** Partitions that have been removed from the assignment
          * but not yet decommissioned. (not included in .all) */
         rd_kafka_topic_partition_list_t *removed;
