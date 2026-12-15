@@ -44,6 +44,13 @@ const int32_t retry_max_ms = 1000;
  * The exponential backoff does not apply in this case we just apply the jitter
  * to the backoff of intervalled query The retry count is non - deterministic as
  * fresh request spawned on its own.
+ *
+ * The errors are installed before the consumer exists, since coordinator
+ * discovery starts at creation: a query answered before them leaves the next
+ * one 600 s away. The first FindCoordinator goes with the bootstrap broker's
+ * Metadata; its reply retires the bootstrap broker, which resets the query
+ * interval by design, so the gap after it measures that retirement, not the
+ * backoff, and is skipped.
  */
 static void test_find_coordinator(rd_kafka_mock_cluster_t *mcluster,
                                   const char *topic,
@@ -52,6 +59,7 @@ static void test_find_coordinator(rd_kafka_mock_cluster_t *mcluster,
         size_t request_cnt                 = 0;
         int64_t previous_request_ts        = -1;
         int32_t retry_count                = 0;
+        int32_t find_coordinator_cnt       = 0;
         int32_t num_retries                = 4;
         const int32_t low                  = 1000;
         int32_t buffer                     = 200;  // 200 ms buffer added
@@ -63,21 +71,26 @@ static void test_find_coordinator(rd_kafka_mock_cluster_t *mcluster,
         test_conf_set(conf, "auto.offset.reset", "earliest");
         test_conf_set(conf, "enable.auto.commit", "false");
 
-        consumer = test_create_consumer(topic, NULL, conf, NULL);
-
         rd_kafka_mock_push_request_errors(
             mcluster, RD_KAFKAP_FindCoordinator, num_retries,
             RD_KAFKA_RESP_ERR_GROUP_COORDINATOR_NOT_AVAILABLE,
             RD_KAFKA_RESP_ERR_GROUP_COORDINATOR_NOT_AVAILABLE,
             RD_KAFKA_RESP_ERR_GROUP_COORDINATOR_NOT_AVAILABLE,
             RD_KAFKA_RESP_ERR_GROUP_COORDINATOR_NOT_AVAILABLE);
+
+        consumer = test_create_consumer(topic, NULL, conf, NULL);
+
         /* This will trigger a find_coordinator request */
         rkm = rd_kafka_consumer_poll(consumer, 10 * 1000);
         if (rkm)
                 rd_kafka_message_destroy(rkm);
         rd_sleep(4);
         requests = rd_kafka_mock_get_requests(mcluster, &request_cnt);
-        for (i = 0; (i < request_cnt) && (retry_count < num_retries); i++) {
+        /* Only the num_retries - 1 gaps after the first that follow an
+         * error reply are retries: the query after the last error is
+         * answered, and a later one is not a retry. */
+        for (i = 0; (i < request_cnt) && (retry_count < num_retries - 1);
+             i++) {
                 TEST_SAY("Broker Id : %d API Key : %d Timestamp : %" PRId64
                          "\n",
                          rd_kafka_mock_request_id(requests[i]),
@@ -88,7 +101,9 @@ static void test_find_coordinator(rd_kafka_mock_cluster_t *mcluster,
                     RD_KAFKAP_FindCoordinator)
                         continue;
 
-                if (previous_request_ts != -1) {
+                find_coordinator_cnt++;
+                /* Skip the bootstrap-retirement gap after the first. */
+                if (find_coordinator_cnt > 2) {
                         int64_t time_difference =
                             (rd_kafka_mock_request_timestamp(requests[i]) -
                              previous_request_ts) /
@@ -104,6 +119,10 @@ static void test_find_coordinator(rd_kafka_mock_cluster_t *mcluster,
                 previous_request_ts =
                     rd_kafka_mock_request_timestamp(requests[i]);
         }
+        TEST_ASSERT(retry_count >= num_retries - 1,
+                    "Expected at least %d measured FindCoordinator retry "
+                    "intervals, got %d",
+                    num_retries - 1, retry_count);
         rd_kafka_destroy(consumer);
         rd_kafka_mock_request_destroy_array(requests, request_cnt);
         rd_kafka_mock_clear_requests(mcluster);
@@ -165,12 +184,9 @@ static void helper_exponential_backoff(rd_kafka_mock_cluster_t *mcluster,
 }
 /**
  * @brief offset_commit test
- * We fail the request with RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS so
- * that the request is retried with the exponential backoff. The max retries
- * allowed is 2 for offset_commit. The RPC calls rd_kafka_buf_retry for its
- * retry attempt so this tests all such RPCs which depend on it for retrying.
- * The retry number of request is deterministic i.e no fresh requests are
- * spawned on its own. Also the max retries is 2 for Offset Commit.
+ * We fail the request with RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS.
+ * An OffsetCommit is retried only while it was never transmitted, so this
+ * transmitted request is not retried and the commit ends with the error.
  */
 static void test_offset_commit(rd_kafka_mock_cluster_t *mcluster,
                                const char *topic,
@@ -179,6 +195,11 @@ static void test_offset_commit(rd_kafka_mock_cluster_t *mcluster,
         rd_kafka_message_t *rkm;
         rd_kafka_topic_partition_list_t *offsets;
         rd_kafka_topic_partition_t *rktpar;
+        rd_kafka_mock_request_t **requests = NULL;
+        size_t request_cnt                 = 0;
+        size_t commit_cnt                  = 0;
+        rd_kafka_resp_err_t err;
+        size_t i;
         SUB_TEST();
         test_conf_set(conf, "auto.offset.reset", "earliest");
         test_conf_set(conf, "enable.auto.commit", "false");
@@ -190,8 +211,7 @@ static void test_offset_commit(rd_kafka_mock_cluster_t *mcluster,
                 rd_kafka_message_destroy(rkm);
         rd_sleep(4);
         rd_kafka_mock_push_request_errors(
-            mcluster, RD_KAFKAP_OffsetCommit, 2,
-            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS,
+            mcluster, RD_KAFKAP_OffsetCommit, 1,
             RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
 
         offsets = rd_kafka_topic_partition_list_new(1);
@@ -199,11 +219,22 @@ static void test_offset_commit(rd_kafka_mock_cluster_t *mcluster,
         /* Setting Offset to an arbitrary number */
         rktpar->offset = 4;
         /* rd_kafka_commit will trigger OffsetCommit RPC call */
-        rd_kafka_commit(consumer, offsets, 0);
+        err = rd_kafka_commit(consumer, offsets, 0);
         rd_kafka_topic_partition_list_destroy(offsets);
-        rd_sleep(3);
+        TEST_ASSERT(err == RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS,
+                    "Expected commit to fail with "
+                    "ERR_COORDINATOR_LOAD_IN_PROGRESS, not %s",
+                    rd_kafka_err2name(err));
 
-        helper_exponential_backoff(mcluster, RD_KAFKAP_OffsetCommit);
+        requests = rd_kafka_mock_get_requests(mcluster, &request_cnt);
+        for (i = 0; i < request_cnt; i++)
+                if (rd_kafka_mock_request_api_key(requests[i]) ==
+                    RD_KAFKAP_OffsetCommit)
+                        commit_cnt++;
+        rd_kafka_mock_request_destroy_array(requests, request_cnt);
+        TEST_ASSERT(commit_cnt == 1,
+                    "Expected 1 OffsetCommit request, not %" PRIusz,
+                    commit_cnt);
 
 
         rd_kafka_destroy(consumer);

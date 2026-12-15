@@ -371,9 +371,11 @@ rd_kafka_commit0(rd_kafka_t *rk,
         if (rktp)
                 rko->rko_rktp = rd_kafka_toppar_keep(rktp);
 
-        if (offsets)
+        if (offsets) {
                 rko->rko_u.offset_commit.partitions =
                     rd_kafka_topic_partition_list_copy(offsets);
+                rd_kafka_topic_partition_list_clear_replies(rko->rko_u.offset_commit.partitions);
+        }
 
         rd_kafka_q_enq(rkcg->rkcg_ops, rko);
 
@@ -647,6 +649,9 @@ rd_kafka_resp_err_t rd_kafka_offset_store(rd_kafka_topic_t *app_rkt,
         rd_kafka_fetch_pos_t pos =
             RD_KAFKA_FETCH_POS(offset + 1, -1 /*no leader epoch known*/);
 
+        if (unlikely(!rkt))
+                return rd_kafka_last_error();
+
         /* Find toppar */
         rd_kafka_topic_rdlock(rkt);
         if (!(rktp = rd_kafka_toppar_get(rkt, partition, 0 /*!ua_on_miss*/))) {
@@ -670,6 +675,8 @@ rd_kafka_offsets_store(rd_kafka_t *rk,
         int i;
         int ok_cnt                   = 0;
         rd_kafka_resp_err_t last_err = RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        rd_kafka_topic_partition_list_clear_replies(offsets);
 
         if (rk->rk_conf.enable_auto_offset_store)
                 return RD_KAFKA_RESP_ERR__INVALID_ARG;
@@ -768,12 +775,84 @@ static rd_kafka_op_res_t rd_kafka_offset_reset_op_cb(rd_kafka_t *rk,
                                                      rd_kafka_q_t *rkq,
                                                      rd_kafka_op_t *rko) {
         rd_kafka_toppar_t *rktp = rko->rko_rktp;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: nothing to apply. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY)
+                return RD_KAFKA_OP_RES_HANDLED;
+
         rd_kafka_toppar_lock(rktp);
         rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
                               rko->rko_u.offset_reset.pos, rko->rko_err, "%s",
                               rko->rko_u.offset_reset.reason);
         rd_kafka_toppar_unlock(rktp);
         return RD_KAFKA_OP_RES_HANDLED;
+}
+
+static rd_kafka_op_res_t
+rd_kafka_offset_reset_fetch_op_cb(rd_kafka_t *rk,
+                                  rd_kafka_q_t *rkq,
+                                  rd_kafka_op_t *rko) {
+        rd_kafka_toppar_t *rktp = rko->rko_rktp;
+        int32_t version         = rko->rko_u.offset_reset.version;
+        rd_bool_t pending;
+
+        /* Destruction, possibly synchronous under the submitter's
+         * partition lock: nothing to apply. */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY)
+                return RD_KAFKA_OP_RES_HANDLED;
+
+        rd_kafka_toppar_lock(rktp);
+        pending = rktp->rktp_fetch_reset_version == version;
+        if (pending)
+                rktp->rktp_fetch_reset_version = 0;
+        /* Apply the policy only to the position the Fetch was for. No other
+         * Fetch ran at that version meanwhile, also across a migration: the
+         * pending reset holds the fetch gate until it is applied here. */
+        if (pending && version == rktp->rktp_op_version &&
+            !rktp->rktp_wait_stop)
+                rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
+                                      rko->rko_u.offset_reset.pos,
+                                      rko->rko_err, "%s",
+                                      rko->rko_u.offset_reset.reason);
+        else
+                rd_kafka_dbg(rk, TOPIC, "OFFSET",
+                             "%s [%" PRId32
+                             "]: ignoring Fetch offset reset for a replaced "
+                             "position (v%" PRId32 ", current v%" PRId32 ")",
+                             rktp->rktp_rkt->rkt_topic->str,
+                             rktp->rktp_partition, version,
+                             rktp->rktp_op_version);
+        rd_kafka_toppar_unlock(rktp);
+        return RD_KAFKA_OP_RES_HANDLED;
+}
+
+/**
+ * @brief Hand a definitive Fetch error of the current position to the main
+ *        thread's auto.offset.reset policy. The partition does not fetch
+ *        at \p version until the op is applied, also across a migration,
+ *        so the reset still belongs to that position when it is applied.
+ *
+ * @locality broker thread
+ * @locks_required rd_kafka_toppar_lock(rktp), with the Fetch checked current
+ */
+void rd_kafka_offset_reset_fetch(rd_kafka_toppar_t *rktp,
+                                 int32_t broker_id,
+                                 rd_kafka_fetch_pos_t err_pos,
+                                 rd_kafka_resp_err_t err,
+                                 int32_t version,
+                                 const char *reason) {
+        rd_kafka_op_t *rko =
+            rd_kafka_op_new(RD_KAFKA_OP_OFFSET_RESET | RD_KAFKA_OP_CB);
+        rko->rko_op_cb                    = rd_kafka_offset_reset_fetch_op_cb;
+        rko->rko_err                      = err;
+        rko->rko_rktp                     = rd_kafka_toppar_keep(rktp);
+        rko->rko_u.offset_reset.broker_id = broker_id;
+        rko->rko_u.offset_reset.pos       = err_pos;
+        rko->rko_u.offset_reset.reason    = rd_strdup(reason);
+        rko->rko_u.offset_reset.version   = version;
+        rktp->rktp_fetch_reset_version    = version;
+        rd_kafka_q_enq(rktp->rktp_ops, rko);
 }
 
 /**
@@ -826,20 +905,20 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
         if (pos.offset == RD_KAFKA_OFFSET_INVALID) {
                 /* Error, auto.offset.reset tells us to error out. */
                 if (broker_id != RD_KAFKA_NODEID_UA)
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s (broker %" PRId32 ")",
                             reason, rd_kafka_err2str(err), broker_id);
                 else
-                        rd_kafka_consumer_err(
-                            rktp->rktp_fetchq, broker_id,
-                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET, 0, NULL, rktp,
+                        rd_kafka_consumer_err_terminal(
+                            rktp, broker_id,
+                            RD_KAFKA_RESP_ERR__AUTO_OFFSET_RESET,
                             err_pos.offset, "%s: %s", reason,
                             rd_kafka_err2str(err));
 
-                rd_kafka_toppar_set_fetch_state(rktp,
-                                                RD_KAFKA_TOPPAR_FETCH_NONE);
+                rd_kafka_toppar_set_fetch_state(
+                    rktp, RD_KAFKA_TOPPAR_FETCH_RESET_ERROR);
 
         } else if (pos.offset == RD_KAFKA_OFFSET_BEGINNING &&
                    rktp->rktp_lo_offset >= 0) {

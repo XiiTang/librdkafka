@@ -301,13 +301,18 @@ static struct rd_kafka_metadata_cache_entry *rd_kafka_metadata_cache_entry_new(
                 }
         }
 
+        rd_tmpabuf_add_alloc(&tbuf, rd_kafka_broker_reply_size(metadata_internal_topic->reply));
         rd_tmpabuf_finalize(&tbuf);
 
         rkmce = rd_tmpabuf_alloc(&tbuf, sizeof(*rkmce));
+        /* No full-reply generation until a full reply stamps the entry:
+         * hints and partial replies are never regex-owned. */
+        rkmce->rkmce_full_generation = 0;
 
         rkmce->rkmce_mtopic = *mtopic;
 
         rkmce->rkmce_metadata_internal_topic = *metadata_internal_topic;
+        rkmce->rkmce_metadata_internal_topic.reply = rd_kafka_broker_reply_write(&tbuf, metadata_internal_topic->reply);
 
         /* Copy topic name and update pointer */
         rkmce->rkmce_mtopic.topic = rd_tmpabuf_write_str(&tbuf, mtopic->topic);
@@ -543,13 +548,16 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
                 }
         }
 
+        rd_tmpabuf_add_alloc(&tbuf, rd_kafka_broker_reply_size(mdti->reply));
         rd_tmpabuf_finalize(&tbuf);
 
         rkmce = rd_tmpabuf_alloc(&tbuf, sizeof(*rkmce));
+        rkmce->rkmce_full_generation = 0;
 
         rkmce->rkmce_mtopic = *mdt;
 
         rkmce->rkmce_metadata_internal_topic = *mdti;
+        rkmce->rkmce_metadata_internal_topic.reply = rd_kafka_broker_reply_write(&tbuf, mdti->reply);
 
         /* Copy topic name */
         rkmce->rkmce_mtopic.topic = rd_tmpabuf_write_str(&tbuf, mdt->topic);
@@ -612,6 +620,256 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
 }
 
 /**
+ * @brief A topic of an in-progress leader lookup.
+ */
+typedef struct rd_kafka_metadata_cache_interest_s {
+        int refcnt;
+        char topic[1]; /* Topic name, allocated with the struct. */
+} rd_kafka_metadata_cache_interest_t;
+
+
+/**
+ * @returns true if the client has an interest in \p topic:
+ *          a topic handle, the group subscription (a literal name, or a
+ *          regex match listed in the current full reply generation) or an
+ *          in-progress leader lookup. Always true without
+ *          metadata.cache.interest.
+ *
+ * @locks_required rd_kafka_*lock()
+ */
+static rd_bool_t
+rd_kafka_metadata_cache_interested(rd_kafka_t *rk,
+                                   const char *topic,
+                                   int full_generation) {
+        const rd_kafka_topic_t *rkt;
+        const rd_kafka_metadata_cache_interest_t *interest;
+        const rd_kafka_topic_partition_list_t *subscription =
+            rk->rk_metadata_cache.rkmc_interest_subscription;
+        int i;
+
+        if (!rk->rk_conf.metadata_cache_interest)
+                return rd_true;
+
+        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                if (!rd_kafkap_str_cmp_str(rkt->rkt_topic, topic))
+                        return rd_true;
+        }
+
+        RD_LIST_FOREACH(interest, &rk->rk_metadata_cache.rkmc_interest_lookups,
+                        i) {
+                if (!strcmp(interest->topic, topic))
+                        return rd_true;
+        }
+
+        for (i = 0; subscription && i < subscription->cnt; i++) {
+                const char *pattern = subscription->elems[i].topic;
+                if (*pattern != '^') {
+                        if (!strcmp(pattern, topic))
+                                return rd_true;
+                } else if (full_generation &&
+                           full_generation ==
+                               rk->rk_metadata_cache.rkmc_full_generation &&
+                           rd_kafka_topic_match(rk, pattern, topic))
+                        return rd_true;
+        }
+
+        return rd_false;
+}
+
+
+/**
+ * @brief Remove the cache entry of \p topic, valid or a hint, if no
+ *        interest in it remains. Called where an interest ends.
+ *
+ * @locks_required rd_kafka_wrlock()
+ */
+void rd_kafka_metadata_cache_interest_release(rd_kafka_t *rk,
+                                              const char *topic) {
+        struct rd_kafka_metadata_cache_entry *rkmce;
+
+        /* At termination the cache is purged and destroyed as a whole. */
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return;
+        rkmce = rd_kafka_metadata_cache_find(rk, topic, 0 /*any*/);
+        if (rkmce && !rd_kafka_metadata_cache_interested(
+                         rk, topic, rkmce->rkmce_full_generation)) {
+                rd_kafka_metadata_cache_delete(rk, rkmce, 1);
+                rd_kafka_metadata_cache_propagate_changes(rk);
+        }
+}
+
+
+/**
+ * @brief Remove every cache entry, valid or a hint, no interest holds any
+ *        more.
+ *        Called where a subscription changes or a full reply replaces the
+ *        regex snapshot. The caller propagates the changes.
+ *
+ * @returns the number of entries removed.
+ * @locks_required rd_kafka_wrlock()
+ */
+int rd_kafka_metadata_cache_interest_sweep(rd_kafka_t *rk) {
+        struct rd_kafka_metadata_cache_entry *rkmce, *tmp;
+        int cnt = 0;
+
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return 0;
+        TAILQ_FOREACH_SAFE(rkmce, &rk->rk_metadata_cache.rkmc_expiry,
+                           rkmce_link, tmp) {
+                if (!rd_kafka_metadata_cache_interested(
+                        rk, rkmce->rkmce_mtopic.topic,
+                        rkmce->rkmce_full_generation)) {
+                        rd_kafka_metadata_cache_delete(rk, rkmce, 1);
+                        cnt++;
+                }
+        }
+        return cnt;
+}
+
+
+/**
+ * @brief Start the regex-interest generation of an accepted full reply.
+ *
+ * Generations run 1..INT_MAX; 0 means "no full reply" and is never current.
+ * At the rollover every entry's generation is cleared first, so no entry
+ * stamped before it can match a later current generation; the reply being
+ * accepted stamps the topics it lists again.
+ *
+ * @returns the new generation, or 0 without metadata.cache.interest.
+ * @locks_required rd_kafka_wrlock()
+ */
+int rd_kafka_metadata_cache_full_generation_next(rd_kafka_t *rk) {
+        struct rd_kafka_metadata_cache_entry *rkmce;
+
+        if (!rk->rk_conf.metadata_cache_interest)
+                return 0;
+        if (rk->rk_metadata_cache.rkmc_full_generation == INT_MAX) {
+                TAILQ_FOREACH(rkmce, &rk->rk_metadata_cache.rkmc_expiry,
+                              rkmce_link) {
+                        rkmce->rkmce_full_generation = 0;
+                }
+                rk->rk_metadata_cache.rkmc_full_generation = 0;
+        }
+        return ++rk->rk_metadata_cache.rkmc_full_generation;
+}
+
+
+/**
+ * @brief Replace the subscription interest and release what the previous
+ *        subscription held.
+ *
+ * @locks_acquired rd_kafka_wrlock()
+ */
+void rd_kafka_metadata_cache_interest_subscription_set(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *subscription) {
+        /* At termination the cache is purged and destroyed as a whole. */
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return;
+        rd_kafka_wrlock(rk);
+        RD_IF_FREE(rk->rk_metadata_cache.rkmc_interest_subscription,
+                   rd_kafka_topic_partition_list_destroy);
+        rk->rk_metadata_cache.rkmc_interest_subscription =
+            subscription ? rd_kafka_topic_partition_list_copy(subscription)
+                         : NULL;
+        /* A full reply accepted before this subscription cached none of its
+         * regex matches, so the consumer group must not treat it as current
+         * full metadata: the next join requests a new one, as Java requests
+         * a metadata update on a pattern subscription. */
+        if (subscription) {
+                int i;
+                for (i = 0; i < subscription->cnt; i++) {
+                        if (*subscription->elems[i].topic == '^') {
+                                rk->rk_ts_full_metadata = 0;
+                                break;
+                        }
+                }
+        }
+        if (rd_kafka_metadata_cache_interest_sweep(rk))
+                rd_kafka_metadata_cache_propagate_changes(rk);
+        rd_kafka_wrunlock(rk);
+}
+
+
+/**
+ * @brief Hold an interest in each topic of \p partitions for the duration
+ *        of a leader lookup.
+ *
+ * @locks_acquired rd_kafka_wrlock()
+ */
+void rd_kafka_metadata_cache_interest_lookup_add(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *partitions) {
+        int i, j;
+
+        /* At termination the cache is purged and destroyed as a whole. */
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return;
+        rd_kafka_wrlock(rk);
+        for (i = 0; i < partitions->cnt; i++) {
+                const char *topic = partitions->elems[i].topic;
+                rd_kafka_metadata_cache_interest_t *interest = NULL;
+                RD_LIST_FOREACH(interest,
+                                &rk->rk_metadata_cache.rkmc_interest_lookups,
+                                j) {
+                        if (!strcmp(interest->topic, topic))
+                                break;
+                }
+                if (j < rd_list_cnt(
+                            &rk->rk_metadata_cache.rkmc_interest_lookups)) {
+                        interest->refcnt++;
+                        continue;
+                }
+                interest = rd_malloc(sizeof(*interest) + strlen(topic));
+                interest->refcnt = 1;
+                memcpy(interest->topic, topic, strlen(topic) + 1);
+                rd_list_add(&rk->rk_metadata_cache.rkmc_interest_lookups,
+                            interest);
+        }
+        rd_kafka_wrunlock(rk);
+}
+
+
+/**
+ * @brief Release the lookup interests rd_kafka_metadata_cache_interest_lookup_add()
+ *        took for \p partitions, and the cache entries no interest holds.
+ *
+ * @locks_acquired rd_kafka_wrlock()
+ */
+void rd_kafka_metadata_cache_interest_lookup_remove(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *partitions) {
+        int i, j;
+
+        /* At termination the cache is purged and destroyed as a whole. */
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return;
+        rd_kafka_wrlock(rk);
+        for (i = 0; i < partitions->cnt; i++) {
+                const char *topic = partitions->elems[i].topic;
+                rd_kafka_metadata_cache_interest_t *interest;
+                RD_LIST_FOREACH(interest,
+                                &rk->rk_metadata_cache.rkmc_interest_lookups,
+                                j) {
+                        if (strcmp(interest->topic, topic))
+                                continue;
+                        if (--interest->refcnt == 0) {
+                                rd_list_remove_elem(
+                                    &rk->rk_metadata_cache
+                                         .rkmc_interest_lookups,
+                                    j);
+                                rd_kafka_metadata_cache_interest_release(
+                                    rk, topic);
+                                rd_free(interest);
+                        }
+                        break;
+                }
+        }
+        rd_kafka_wrunlock(rk);
+}
+
+
+/**
  * @brief Update the metadata cache for a single topic
  *        with the provided metadata.
  *
@@ -648,6 +906,28 @@ int rd_kafka_metadata_cache_topic_update(
     rd_bool_t propagate,
     rd_bool_t include_racks,
     rd_bool_t has_reliable_leader_epochs) {
+        return rd_kafka_metadata_cache_topic_update_full(
+            rk, mdt, mdti, propagate, include_racks, has_reliable_leader_epochs,
+            0);
+}
+
+/**
+ * @brief rd_kafka_metadata_cache_topic_update() for a topic listed by the
+ *        accepted full reply \p full_generation, or 0 for a partial reply.
+ *
+ * With metadata.cache.interest a topic no interest holds is not cached and
+ * an existing entry for it is removed.
+ *
+ * @locks rd_kafka_wrlock()
+ */
+int rd_kafka_metadata_cache_topic_update_full(
+    rd_kafka_t *rk,
+    const rd_kafka_metadata_topic_t *mdt,
+    const rd_kafka_metadata_topic_internal_t *mdti,
+    rd_bool_t propagate,
+    rd_bool_t include_racks,
+    rd_bool_t has_reliable_leader_epochs,
+    int full_generation) {
         rd_ts_t now        = rd_clock();
         rd_ts_t ts_expires = now + (rk->rk_conf.metadata_max_age_ms * 1000);
         int changed        = 0;
@@ -684,16 +964,38 @@ int rd_kafka_metadata_cache_topic_update(
                         }
 
                         /* Continue */
-                case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
+                case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED: {
+                        int generation;
+                        struct rd_kafka_metadata_cache_entry *existing =
+                            rkmce_current ? rkmce_current
+                                          : rd_kafka_metadata_cache_find(
+                                                rk, mdt->topic, 1);
+                        generation =
+                            full_generation
+                                ? full_generation
+                                : (existing ? existing->rkmce_full_generation
+                                            : 0);
+                        if (!rd_kafka_metadata_cache_interested(
+                                rk, mdt->topic, generation)) {
+                                /* No interest: do not cache it. */
+                                if (existing) {
+                                        rd_kafka_metadata_cache_delete(
+                                            rk, existing, 1);
+                                        changed = 1;
+                                }
+                                break;
+                        }
                         rkmce =
                             rd_kafka_metadata_cache_topic_update_merge_partitions(
                                 rk, rkmce_current, mdt, &mdti_copy,
                                 include_racks, has_reliable_leader_epochs);
+                        rkmce->rkmce_full_generation = generation;
                         /* Insert/replace entry */
                         rd_kafka_metadata_cache_insert(rk, rkmce, now,
                                                        ts_expires);
                         changed = 1;
                         break;
+                }
                 default:
                         break;
                 }
@@ -817,6 +1119,14 @@ int rd_kafka_metadata_cache_hint(rd_kafka_t *rk,
                     RD_ZERO_INIT;
                 /*const*/ struct rd_kafka_metadata_cache_entry *rkmce;
 
+                /* Under metadata.cache.interest a hint needs a current
+                 * interest like any entry; the topic is still queried. */
+                if (!rd_kafka_metadata_cache_interested(rk, topic, 0)) {
+                        if (dst)
+                                rd_list_add(dst, rd_strdup(topic));
+                        continue;
+                }
+
                 if ((rkmce =
                          rd_kafka_metadata_cache_find(rk, topic, 0 /*any*/))) {
                         if (RD_KAFKA_METADATA_CACHE_VALID(rkmce) ||
@@ -906,6 +1216,7 @@ void rd_kafka_metadata_cache_init(rd_kafka_t *rk) {
         cnd_init(&rk->rk_metadata_cache.rkmc_cnd);
         rd_list_init(&rk->rk_metadata_cache.rkmc_observers, 8,
                      rd_kafka_enq_once_trigger_destroy);
+        rd_list_init(&rk->rk_metadata_cache.rkmc_interest_lookups, 0, rd_free);
 }
 
 /**
@@ -923,6 +1234,9 @@ void rd_kafka_metadata_cache_destroy(rd_kafka_t *rk) {
         cnd_destroy(&rk->rk_metadata_cache.rkmc_cnd);
         rd_avl_destroy(&rk->rk_metadata_cache.rkmc_avl);
         rd_avl_destroy(&rk->rk_metadata_cache.rkmc_avl_by_id);
+        rd_list_destroy(&rk->rk_metadata_cache.rkmc_interest_lookups);
+        RD_IF_FREE(rk->rk_metadata_cache.rkmc_interest_subscription,
+                   rd_kafka_topic_partition_list_destroy);
 }
 
 
@@ -1249,6 +1563,389 @@ void rd_kafka_metadata_cache_dump(FILE *fp, rd_kafka_t *rk) {
                             ? rd_kafka_err2str(rkmce->rkmce_mtopic.err)
                             : "");
         }
+}
+
+/**@}*/
+
+
+/**
+ * @name Unit tests for metadata.cache.interest
+ * @{
+ */
+#include "rdunittest.h"
+
+/** @brief Apply one reply topic, as rd_kafka_parse_Metadata0() does. */
+static void ut_interest_reply(rd_kafka_t *rk,
+                              const char *topic,
+                              int full_generation) {
+        rd_kafka_metadata_topic_t mdt = {.topic = (char *)topic};
+        rd_kafka_metadata_topic_internal_t mdti = RD_ZERO_INIT;
+        rd_kafka_metadata_cache_topic_update_full(
+            rk, &mdt, &mdti, rd_false, rd_false, rd_false, full_generation);
+}
+
+/** @brief Accept a full reply listing \p topics. */
+static void ut_interest_full_reply(rd_kafka_t *rk,
+                                   const char **topics,
+                                   int topic_cnt) {
+        int i, generation;
+        rd_kafka_wrlock(rk);
+        generation = rd_kafka_metadata_cache_full_generation_next(rk);
+        for (i = 0; i < topic_cnt; i++)
+                ut_interest_reply(rk, topics[i], generation);
+        rd_kafka_metadata_cache_interest_sweep(rk);
+        rd_kafka_wrunlock(rk);
+}
+
+static void ut_interest_partial_reply(rd_kafka_t *rk, const char *topic) {
+        rd_kafka_wrlock(rk);
+        ut_interest_reply(rk, topic, 0);
+        rd_kafka_wrunlock(rk);
+}
+
+static rd_bool_t ut_interest_cached(rd_kafka_t *rk, const char *topic) {
+        rd_bool_t cached;
+        rd_kafka_rdlock(rk);
+        cached = rd_kafka_metadata_cache_find(rk, topic, 1 /*valid*/) != NULL;
+        rd_kafka_rdunlock(rk);
+        return cached;
+}
+
+static int ut_interest_valid_cnt(rd_kafka_t *rk) {
+        struct rd_kafka_metadata_cache_entry *rkmce;
+        int cnt = 0;
+        rd_kafka_rdlock(rk);
+        TAILQ_FOREACH(rkmce, &rk->rk_metadata_cache.rkmc_expiry, rkmce_link) {
+                if (RD_KAFKA_METADATA_CACHE_VALID(rkmce))
+                        cnt++;
+        }
+        rd_kafka_rdunlock(rk);
+        return cnt;
+}
+
+/** @returns every cache entry, valid or a hint. */
+static int ut_interest_entry_cnt(rd_kafka_t *rk) {
+        int cnt;
+        rd_kafka_rdlock(rk);
+        cnt = rk->rk_metadata_cache.rkmc_cnt;
+        rd_kafka_rdunlock(rk);
+        return cnt;
+}
+
+static rd_bool_t ut_interest_hinted(rd_kafka_t *rk, const char *topic) {
+        const struct rd_kafka_metadata_cache_entry *rkmce;
+        rd_bool_t hinted;
+        rd_kafka_rdlock(rk);
+        rkmce  = rd_kafka_metadata_cache_find(rk, topic, 0 /*any*/);
+        hinted = rkmce && !RD_KAFKA_METADATA_CACHE_VALID(rkmce);
+        rd_kafka_rdunlock(rk);
+        return hinted;
+}
+
+static rd_kafka_t *ut_interest_client(rd_bool_t interest) {
+        rd_kafka_conf_t *conf = rd_kafka_conf_new();
+        char errstr[256];
+        rd_kafka_t *rk;
+        /* Ordinary expiry cannot remove an entry during the test: each
+         * removal below is the release where the interest ended. */
+        rd_kafka_conf_res_t res;
+        res = rd_kafka_conf_set(conf, "metadata.max.age.ms", "3600000", errstr,
+                                sizeof(errstr));
+        if (res == RD_KAFKA_CONF_OK)
+                res = rd_kafka_conf_set(conf, "metadata.cache.interest",
+                                        interest ? "true" : "false", errstr,
+                                        sizeof(errstr));
+        if (res != RD_KAFKA_CONF_OK) {
+                RD_UT_SAY("configuration: %s", errstr);
+                rd_kafka_conf_destroy(conf);
+                return NULL;
+        }
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
+        if (!rk)
+                RD_UT_SAY("client: %s", errstr);
+        return rk;
+}
+
+static int unittest_metadata_cache_interest_disabled(void) {
+        rd_kafka_t *rk = ut_interest_client(rd_false);
+        RD_UT_BEGIN();
+        RD_UT_ASSERT(rk, "client");
+        ut_interest_partial_reply(rk, "unrequested");
+        RD_UT_ASSERT(ut_interest_cached(rk, "unrequested"),
+                     "without the property every reply topic is cached");
+        rd_kafka_wrlock(rk);
+        RD_UT_ASSERT(rd_kafka_metadata_cache_full_generation_next(rk) == 0 &&
+                         rk->rk_metadata_cache.rkmc_full_generation == 0,
+                     "without the property a full reply starts a generation");
+        rd_kafka_wrunlock(rk);
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
+static int unittest_metadata_cache_interest_retention(void) {
+        rd_kafka_t *rk = ut_interest_client(rd_true);
+        rd_kafka_topic_t *rkt;
+        rd_kafka_topic_partition_list_t *subscription, *lookup, *other;
+        rd_kafka_topic_partition_list_t *lookup_hint, *lookup_hint2, *rx;
+        rd_kafka_topic_partition_list_t *literal, *regex;
+        const char *lit_full[] = {"lit-other"};
+        rd_list_t hint_topics, hinted;
+        const char *gen1[] = {"gen-a"};
+        const char *gen2[] = {"gen-b"};
+        const char *full1[] = {"rx-a", "rx-b", "unrelated-1"};
+        const char *full2[] = {"rx-b", "unrelated-2"};
+        int i;
+
+        RD_UT_BEGIN();
+        RD_UT_ASSERT(rk, "client");
+
+        /* A reply topic without an interest is not cached. */
+        ut_interest_partial_reply(rk, "unrequested");
+        RD_UT_ASSERT(!ut_interest_cached(rk, "unrequested"),
+                     "unrequested topic cached");
+
+        /* A topic handle holds its topic. */
+        rkt = rd_kafka_topic_new(rk, "handle", NULL);
+        ut_interest_partial_reply(rk, "handle");
+        RD_UT_ASSERT(ut_interest_cached(rk, "handle"),
+                     "handle topic not cached");
+
+        /* The subscription: literal names, and regex matches listed by the
+         * latest accepted full reply. */
+        subscription = rd_kafka_topic_partition_list_new(2);
+        rd_kafka_topic_partition_list_add(subscription, "subscribed",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_topic_partition_list_add(subscription, "^rx-.*",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, subscription);
+        ut_interest_partial_reply(rk, "subscribed");
+        RD_UT_ASSERT(ut_interest_cached(rk, "subscribed"),
+                     "literal subscription topic not cached");
+        ut_interest_partial_reply(rk, "rx-a");
+        RD_UT_ASSERT(!ut_interest_cached(rk, "rx-a"),
+                     "partial reply grew the regex snapshot");
+        ut_interest_full_reply(rk, full1, RD_ARRAYSIZE(full1));
+        RD_UT_ASSERT(ut_interest_cached(rk, "rx-a") &&
+                         ut_interest_cached(rk, "rx-b"),
+                     "full reply regex matches not cached");
+        RD_UT_ASSERT(!ut_interest_cached(rk, "unrelated-1"),
+                     "full reply cached an unrelated topic");
+        ut_interest_partial_reply(rk, "rx-a");
+        RD_UT_ASSERT(ut_interest_cached(rk, "rx-a"),
+                     "partial reply dropped a snapshot topic");
+
+        /* A full reply that no longer lists a regex match releases it. */
+        ut_interest_full_reply(rk, full2, RD_ARRAYSIZE(full2));
+        RD_UT_ASSERT(!ut_interest_cached(rk, "rx-a"),
+                     "replaced regex snapshot kept rx-a");
+        RD_UT_ASSERT(ut_interest_cached(rk, "rx-b"), "relisted rx-b released");
+        ut_interest_partial_reply(rk, "rx-c");
+        RD_UT_ASSERT(!ut_interest_cached(rk, "rx-c"),
+                     "partial reply outside the snapshot retained");
+
+        /* A lookup holds its topics until it ends, also when they arrive in
+         * separate replies, and its interests are counted. */
+        lookup = rd_kafka_topic_partition_list_new(2);
+        rd_kafka_topic_partition_list_add(lookup, "lookup-1", 0);
+        rd_kafka_topic_partition_list_add(lookup, "lookup-2", 0);
+        other = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(other, "lookup-1", 1);
+        rd_kafka_metadata_cache_interest_lookup_add(rk, lookup);
+        rd_kafka_metadata_cache_interest_lookup_add(rk, other);
+        ut_interest_partial_reply(rk, "lookup-1");
+        ut_interest_partial_reply(rk, "lookup-2");
+        RD_UT_ASSERT(ut_interest_cached(rk, "lookup-1") &&
+                         ut_interest_cached(rk, "lookup-2"),
+                     "lookup topics in separate replies not both kept");
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, lookup);
+        RD_UT_ASSERT(!ut_interest_cached(rk, "lookup-2"),
+                     "completed lookup kept its topic");
+        RD_UT_ASSERT(ut_interest_cached(rk, "lookup-1"),
+                     "a running lookup lost its topic");
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, other);
+        RD_UT_ASSERT(!ut_interest_cached(rk, "lookup-1"),
+                     "last lookup kept its topic");
+
+        /* Unsubscribing releases the subscription's entries. */
+        rd_kafka_metadata_cache_interest_subscription_set(rk, NULL);
+        RD_UT_ASSERT(!ut_interest_cached(rk, "subscribed") &&
+                         !ut_interest_cached(rk, "rx-b"),
+                     "unsubscribe kept subscription topics");
+        RD_UT_ASSERT(ut_interest_cached(rk, "handle"),
+                     "unsubscribe released a handle topic");
+
+        /* Disjoint full refreshes and completed lookups never leave more
+         * entries than live interests (the handle), while a lookup started
+         * between them completes with its topic cached. */
+        for (i = 0; i < 16; i++) {
+                char names[3][32];
+                const char *full[3];
+                rd_kafka_topic_partition_list_t *running =
+                    rd_kafka_topic_partition_list_new(1);
+                int j;
+                for (j = 0; j < 3; j++) {
+                        rd_snprintf(names[j], sizeof(names[j]), "round-%d-%d",
+                                    i, j);
+                        full[j] = names[j];
+                }
+                rd_kafka_topic_partition_list_add(running, names[0], 0);
+                rd_kafka_metadata_cache_interest_lookup_add(rk, running);
+                ut_interest_full_reply(rk, full, 3);
+                RD_UT_ASSERT(ut_interest_cached(rk, names[0]),
+                             "running lookup topic missing");
+                RD_UT_ASSERT(ut_interest_valid_cnt(rk) == 2,
+                             "round %d: %d entries for 2 interests", i,
+                             ut_interest_valid_cnt(rk));
+                rd_kafka_metadata_cache_interest_lookup_remove(rk, running);
+                RD_UT_ASSERT(ut_interest_valid_cnt(rk) == 1,
+                             "round %d: %d entries for 1 interest", i,
+                             ut_interest_valid_cnt(rk));
+                rd_kafka_topic_partition_list_destroy(running);
+        }
+
+        /* A topic without an interest gets no hint but is still queried. */
+        rd_list_init(&hint_topics, 1, NULL);
+        rd_list_add(&hint_topics, (void *)"hinted");
+        rd_list_init(&hinted, 1, rd_free);
+        rd_kafka_wrlock(rk);
+        RD_UT_ASSERT(rd_kafka_metadata_cache_hint(
+                         rk, &hint_topics, &hinted,
+                         RD_KAFKA_RESP_ERR__WAIT_CACHE) == 0,
+                     "ownerless hint inserted");
+        rd_kafka_wrunlock(rk);
+        RD_UT_ASSERT(rd_list_cnt(&hinted) == 1 &&
+                         !ut_interest_hinted(rk, "hinted"),
+                     "ownerless topic not queried, or hinted");
+
+        /* With an interest, hints coalesce, and the reply is kept until the
+         * interest ends. */
+        lookup_hint = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(lookup_hint, "hinted", 0);
+        rd_kafka_metadata_cache_interest_lookup_add(rk, lookup_hint);
+        rd_kafka_wrlock(rk);
+        RD_UT_ASSERT(rd_kafka_metadata_cache_hint(
+                         rk, &hint_topics, &hinted,
+                         RD_KAFKA_RESP_ERR__WAIT_CACHE) == 1,
+                     "first hint not inserted");
+        RD_UT_ASSERT(rd_kafka_metadata_cache_hint(
+                         rk, &hint_topics, &hinted,
+                         RD_KAFKA_RESP_ERR__WAIT_CACHE) == 0 &&
+                         rd_list_cnt(&hinted) == 2,
+                     "hint not coalesced");
+        rd_kafka_wrunlock(rk);
+        RD_UT_ASSERT(ut_interest_hinted(rk, "hinted"), "hint missing");
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, lookup_hint);
+        RD_UT_ASSERT(!ut_interest_hinted(rk, "hinted"),
+                     "hint outlived its last interest");
+        rd_list_destroy(&hinted);
+        rd_list_destroy(&hint_topics);
+
+        /* Subscription turnover while every reply is held: only the current
+         * subscription's hint and the running lookup's hint remain, beside
+         * the handle's entry, and the lookup still completes. */
+        lookup_hint2 = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(lookup_hint2, "held-lookup", 0);
+        rd_kafka_metadata_cache_interest_lookup_add(rk, lookup_hint2);
+        rd_kafka_metadata_cache_hint_rktparlist(rk, lookup_hint2, NULL);
+        for (i = 0; i < 16; i++) {
+                char name[32];
+                rd_kafka_topic_partition_list_t *turn =
+                    rd_kafka_topic_partition_list_new(1);
+                rd_list_t names;
+                rd_snprintf(name, sizeof(name), "turn-%d", i);
+                rd_kafka_topic_partition_list_add(turn, name,
+                                                  RD_KAFKA_PARTITION_UA);
+                rd_kafka_metadata_cache_interest_subscription_set(rk, turn);
+                /* As rd_kafka_cgrp_metadata_refresh() hints, and as its
+                 * no-broker path hints _NOENT. */
+                rd_kafka_metadata_cache_hint_rktparlist(rk, turn, NULL);
+                rd_list_init(&names, 1, NULL);
+                rd_list_add(&names, name);
+                rd_kafka_wrlock(rk);
+                rd_kafka_metadata_cache_hint(rk, &names, NULL,
+                                             RD_KAFKA_RESP_ERR__NOENT);
+                rd_kafka_wrunlock(rk);
+                rd_list_destroy(&names);
+                RD_UT_ASSERT(ut_interest_hinted(rk, name),
+                             "turn %d: current subscription not hinted", i);
+                RD_UT_ASSERT(ut_interest_entry_cnt(rk) == 3,
+                             "turn %d: %d entries for 3 interests", i,
+                             ut_interest_entry_cnt(rk));
+                rd_kafka_topic_partition_list_destroy(turn);
+        }
+        ut_interest_partial_reply(rk, "held-lookup");
+        RD_UT_ASSERT(ut_interest_cached(rk, "held-lookup"),
+                     "running lookup reply not cached");
+        rd_kafka_metadata_cache_interest_lookup_remove(rk, lookup_hint2);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, NULL);
+        RD_UT_ASSERT(ut_interest_entry_cnt(rk) == 1,
+                     "%d entries for the handle alone",
+                     ut_interest_entry_cnt(rk));
+
+        /* A hint carries no full-reply generation. Replacing its literal
+         * subscription with a regex that matches it, when the latest full
+         * reply did not list it, leaves it without an interest. */
+        literal = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(literal, "lit-x",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, literal);
+        ut_interest_full_reply(rk, lit_full, RD_ARRAYSIZE(lit_full));
+        rd_kafka_metadata_cache_hint_rktparlist(rk, literal, NULL);
+        rd_kafka_rdlock(rk);
+        {
+                const struct rd_kafka_metadata_cache_entry *hint =
+                    rd_kafka_metadata_cache_find(rk, "lit-x", 0 /*any*/);
+                RD_UT_ASSERT(hint && !RD_KAFKA_METADATA_CACHE_VALID(hint) &&
+                                 hint->rkmce_full_generation == 0,
+                             "literal hint missing or stamped");
+        }
+        rd_kafka_rdunlock(rk);
+        regex = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(regex, "^lit-.*",
+                                          RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, regex);
+        RD_UT_ASSERT(!ut_interest_hinted(rk, "lit-x"),
+                     "regex kept a hint the latest full reply did not list");
+        rd_kafka_metadata_cache_interest_subscription_set(rk, NULL);
+        rd_kafka_topic_partition_list_destroy(regex);
+        rd_kafka_topic_partition_list_destroy(literal);
+
+        /* Generation rollover keeps 0 reserved and makes no earlier snapshot
+         * current. */
+        rx = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(rx, "^gen-.*", RD_KAFKA_PARTITION_UA);
+        rd_kafka_metadata_cache_interest_subscription_set(rk, rx);
+        rd_kafka_wrlock(rk);
+        rk->rk_metadata_cache.rkmc_full_generation = INT_MAX - 1;
+        rd_kafka_wrunlock(rk);
+        ut_interest_full_reply(rk, gen1, RD_ARRAYSIZE(gen1));
+        RD_UT_ASSERT(ut_interest_cached(rk, "gen-a") &&
+                         rk->rk_metadata_cache.rkmc_full_generation == INT_MAX,
+                     "generation INT_MAX snapshot");
+        ut_interest_full_reply(rk, gen2, RD_ARRAYSIZE(gen2));
+        RD_UT_ASSERT(rk->rk_metadata_cache.rkmc_full_generation == 1,
+                     "rollover did not restart at 1");
+        RD_UT_ASSERT(!ut_interest_cached(rk, "gen-a") &&
+                         ut_interest_cached(rk, "gen-b"),
+                     "rollover kept the earlier snapshot");
+        rd_kafka_metadata_cache_interest_subscription_set(rk, NULL);
+        rd_kafka_topic_partition_list_destroy(rx);
+        rd_kafka_topic_partition_list_destroy(lookup_hint2);
+        rd_kafka_topic_partition_list_destroy(lookup_hint);
+
+        rd_kafka_topic_partition_list_destroy(other);
+        rd_kafka_topic_partition_list_destroy(lookup);
+        rd_kafka_topic_partition_list_destroy(subscription);
+        rd_kafka_topic_destroy(rkt);
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
+int unittest_metadata_cache(void) {
+        int fails = 0;
+        fails += unittest_metadata_cache_interest_disabled();
+        fails += unittest_metadata_cache_interest_retention();
+        return fails;
 }
 
 /**@}*/

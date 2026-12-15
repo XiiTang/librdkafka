@@ -215,6 +215,7 @@ _TEST_DECL(0082_fetch_max_bytes);
 _TEST_DECL(0083_cb_event);
 _TEST_DECL(0084_destroy_flags_local);
 _TEST_DECL(0084_destroy_flags);
+_TEST_DECL(0084_destroy_flags_mock);
 _TEST_DECL(0085_headers);
 _TEST_DECL(0086_purge_local);
 _TEST_DECL(0086_purge_remote);
@@ -317,6 +318,8 @@ _TEST_DECL(0187_legacy_msgset_fetch_mock);
 _TEST_DECL(0190_share_consumer_telemetry);
 _TEST_DECL(0191_ipv6_nodename_mock);
 _TEST_DECL(0192_cgrp_static_session_timeout_mock);
+_TEST_DECL(0160_consumer_record_queue);
+_TEST_DECL(0161_position_currency);
 
 /* Manual tests */
 _TEST_DECL(8000_idle);
@@ -497,6 +500,7 @@ struct test tests[] = {
     _TEST(0083_cb_event, 0, TEST_BRKVER(0, 9, 0, 0)),
     _TEST(0084_destroy_flags_local, TEST_F_LOCAL),
     _TEST(0084_destroy_flags, 0),
+    _TEST(0084_destroy_flags_mock, TEST_F_LOCAL),
     _TEST(0085_headers, 0, TEST_BRKVER(0, 11, 0, 0)),
     _TEST(0086_purge_local, TEST_F_LOCAL),
     _TEST(0086_purge_remote, 0),
@@ -618,6 +622,8 @@ struct test tests[] = {
           TEST_BRKVER(4, 2, 0, 0)),
     _TEST(0191_ipv6_nodename_mock, TEST_F_LOCAL),
     _TEST(0192_cgrp_static_session_timeout_mock, TEST_F_LOCAL),
+    _TEST(0160_consumer_record_queue, TEST_F_LOCAL),
+    _TEST(0161_position_currency, TEST_F_LOCAL),
 
     /* Manual tests */
     _TEST(8000_idle, TEST_F_MANUAL),

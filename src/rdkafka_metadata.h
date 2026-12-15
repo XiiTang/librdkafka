@@ -50,6 +50,7 @@ typedef struct rd_kafka_metadata_partition_internal_s {
  * @brief Metadata topic internal container
  */
 typedef struct rd_kafka_metadata_topic_internal_s {
+        const rd_kafka_broker_reply_t *reply; /* borrowed from the metadata/cache backing */
         /** Internal metadata partition structs.
          *  same count as metadata.topics[i].partition_cnt.
          *  Sorted by Partition Id. */
@@ -81,6 +82,7 @@ typedef struct rd_kafka_metadata_internal_s {
                            be kept the first field so the pointer
                            can be cast to *rd_kafka_metadata_internal_t
                            when needed */
+        rd_list_t *replies; /**< Owned projections on this completed result. */
         /* Identical to metadata->brokers, but sorted by broker id. */
         struct rd_kafka_metadata_broker *brokers_sorted;
         /* Internal metadata brokers. Same count as metadata.broker_cnt.
@@ -236,6 +238,10 @@ struct rd_kafka_metadata_cache_entry {
         rd_kafka_metadata_topic_t rkmce_mtopic; /* Cached topic metadata */
         /* Cached internal topic metadata */
         rd_kafka_metadata_topic_internal_t rkmce_metadata_internal_topic;
+        /** The full-reply generation that last listed this topic, or 0.
+         *  With metadata.cache.interest a regex subscription holds the
+         *  entry only while this is the current generation. */
+        int rkmce_full_generation;
         /* rkmce_topics.partitions memory points here. */
 };
 
@@ -276,6 +282,16 @@ struct rd_kafka_metadata_cache {
         int rkmc_waiters;                /* Calls that may wait on rkmc_cnd,
                                           * destroy waits for them to return.
                                           * Protected by rkmc_cnd_lock */
+
+        /* metadata.cache.interest, protected by rk_lock: */
+        int rkmc_full_generation; /**< Current full-reply generation,
+                                   *   1..INT_MAX, 0 before the first. */
+        rd_list_t rkmc_interest_lookups; /**< In-progress leader lookup
+                                          *   topics
+                                          *   (rd_kafka_metadata_cache_interest_t *) */
+        rd_kafka_topic_partition_list_t
+            *rkmc_interest_subscription; /**< Copy of the group
+                                          *   subscription, or NULL. */
 };
 
 
@@ -292,6 +308,27 @@ int rd_kafka_metadata_cache_topic_update(
     rd_bool_t propagate,
     rd_bool_t include_metadata,
     rd_bool_t has_reliable_leader_epochs);
+int rd_kafka_metadata_cache_topic_update_full(
+    rd_kafka_t *rk,
+    const rd_kafka_metadata_topic_t *mdt,
+    const rd_kafka_metadata_topic_internal_t *mdit,
+    rd_bool_t propagate,
+    rd_bool_t include_metadata,
+    rd_bool_t has_reliable_leader_epochs,
+    int full_generation);
+void rd_kafka_metadata_cache_interest_release(rd_kafka_t *rk,
+                                              const char *topic);
+int rd_kafka_metadata_cache_interest_sweep(rd_kafka_t *rk);
+int rd_kafka_metadata_cache_full_generation_next(rd_kafka_t *rk);
+void rd_kafka_metadata_cache_interest_subscription_set(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *subscription);
+void rd_kafka_metadata_cache_interest_lookup_add(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *partitions);
+void rd_kafka_metadata_cache_interest_lookup_remove(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *partitions);
 void rd_kafka_metadata_cache_propagate_changes(rd_kafka_t *rk);
 struct rd_kafka_metadata_cache_entry *
 rd_kafka_metadata_cache_find(rd_kafka_t *rk, const char *topic, int valid);

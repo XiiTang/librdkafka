@@ -1153,7 +1153,20 @@ rd_kafka_transport_t *rd_kafka_transport_connect(rd_kafka_broker_t *rkb,
                    rd_kafka_secproto_names[rkb->rkb_proto], s);
 
         /* Connect to broker */
-        if (rkb->rkb_rk->rk_conf.connect_cb) {
+        if (rkb->rkb_rk->rk_conf.runtime_connect_cb) {
+                /* The runtime callback performs the whole dial and may wait
+                 * for the caller's runtime: call it with no broker lock held,
+                 * passing a copy of the nodename, as the SASL client does.
+                 * Holding rkb_lock here stalls every broker scan (the PID
+                 * timer under rk's write lock, connect_any) for the dial. */
+                char *nodename;
+                rd_kafka_broker_lock(rkb);
+                rd_strdupa(&nodename, rkb->rkb_nodename);
+                rd_kafka_broker_unlock(rkb);
+                r = rkb->rkb_rk->rk_conf.runtime_connect_cb(
+                    s, nodename, rkb->rkb_runtime_id,
+                    rkb->rkb_rk->rk_conf.opaque);
+        } else if (rkb->rkb_rk->rk_conf.connect_cb) {
                 rd_kafka_broker_lock(rkb); /* for rkb_nodename */
                 r = rkb->rkb_rk->rk_conf.connect_cb(
                     s, (struct sockaddr *)sinx, RD_SOCKADDR_INX_LEN(sinx),

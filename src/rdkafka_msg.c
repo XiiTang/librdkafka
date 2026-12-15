@@ -116,6 +116,7 @@ rd_kafka_check_produce(rd_kafka_t *rk, rd_kafka_error_t **errorp) {
 
 
 void rd_kafka_msg_destroy(rd_kafka_t *rk, rd_kafka_msg_t *rkm) {
+        rd_free(rkm->rkm_broker_reply);
         // FIXME
         if (rkm->rkm_flags & RD_KAFKA_MSG_F_ACCOUNT) {
                 rd_dassert(rk || rkm->rkm_rkmessage.rkt);
@@ -179,6 +180,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new00(rd_kafka_topic_t *rkt,
         rkm->rkm_offset    = RD_KAFKA_OFFSET_INVALID;
         rkm->rkm_timestamp = 0;
         rkm->rkm_tstype    = RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
+        rkm->rkm_broker_reply = NULL;
         rkm->rkm_status    = RD_KAFKA_MSG_STATUS_NOT_PERSISTED;
         rkm->rkm_headers   = NULL;
 
@@ -229,6 +231,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
                                          int *errnop,
                                          rd_kafka_headers_t *hdrs,
                                          int64_t timestamp,
+                                         rd_bool_t timestamp_exact,
                                          rd_ts_t now) {
         rd_kafka_msg_t *rkm;
         size_t hdrs_size = 0;
@@ -271,7 +274,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
 
         memset(&rkm->rkm_u.producer, 0, sizeof(rkm->rkm_u.producer));
 
-        if (timestamp)
+        if (timestamp_exact || timestamp)
                 rkm->rkm_timestamp = timestamp;
         else
                 rkm->rkm_timestamp = rd_uclock() / 1000;
@@ -328,7 +331,7 @@ int rd_kafka_msg_new(rd_kafka_topic_t *rkt,
         /* Create message */
         rkm = rd_kafka_msg_new0(rkt, force_partition, msgflags, payload, len,
                                 key, keylen, msg_opaque, &err, &errnox, NULL, 0,
-                                rd_clock());
+                                rd_false, rd_clock());
         if (unlikely(!rkm)) {
                 /* errno is already set by msg_new() */
                 rd_kafka_set_last_error(err, errnox);
@@ -384,6 +387,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         rd_kafka_headers_t *hdrs     = NULL;
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
+        rd_bool_t timestamp_exact    = rd_false;
         size_t i;
 
         if (unlikely(rd_kafka_check_produce(rk, &error)))
@@ -395,6 +399,13 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
                 case RD_KAFKA_VTYPE_TOPIC:
                         rkt = rd_kafka_topic_new0(rk, vu->u.cstr, NULL,
                                                   &existing, 1);
+                        if (unlikely(!rkt)) {
+                                err   = rd_kafka_last_error();
+                                error = rd_kafka_error_new(
+                                    err, "Failed to create topic: %s",
+                                    rd_kafka_err2str(err));
+                                goto err;
+                        }
                         if (!existing)
                                 rd_kafka_topic_fast_leader_query(
                                     rk, rd_true /* force */);
@@ -402,6 +413,13 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
 
                 case RD_KAFKA_VTYPE_RKT:
                         rkt = rd_kafka_topic_proper(vu->u.rkt);
+                        if (unlikely(!rkt)) {
+                                err   = rd_kafka_last_error();
+                                error = rd_kafka_error_new(
+                                    err, "Failed to create topic: %s",
+                                    rd_kafka_err2str(err));
+                                goto err;
+                        }
                         rd_kafka_topic_keep(rkt);
                         break;
 
@@ -428,6 +446,8 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
                         break;
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
+                case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
+                        timestamp_exact = vu->vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = vu->u.i64;
                         break;
 
@@ -484,7 +504,8 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         rkm = rd_kafka_msg_new0(
             rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
             rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len, rkm->rkm_opaque, &err,
-            NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, rd_clock());
+            NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, timestamp_exact,
+            rd_clock());
 
         if (unlikely(err)) {
                 error = rd_kafka_error_new(err, "Failed to produce message: %s",
@@ -556,6 +577,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
         rd_kafka_headers_t *hdrs     = NULL;
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
+        rd_bool_t timestamp_exact    = rd_false;
 
         if (unlikely((err = rd_kafka_check_produce(rk, NULL))))
                 return err;
@@ -567,6 +589,10 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                 case RD_KAFKA_VTYPE_TOPIC:
                         rkt = rd_kafka_topic_new0(rk, va_arg(ap, const char *),
                                                   NULL, &existing, 1);
+                        if (unlikely(!rkt)) {
+                                err = rd_kafka_last_error();
+                                break;
+                        }
                         if (!existing)
                                 rd_kafka_topic_fast_leader_query(
                                     rk, rd_true /* force */);
@@ -575,6 +601,10 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                 case RD_KAFKA_VTYPE_RKT:
                         rkt = rd_kafka_topic_proper(
                             va_arg(ap, rd_kafka_topic_t *));
+                        if (unlikely(!rkt)) {
+                                err = rd_kafka_last_error();
+                                break;
+                        }
                         rd_kafka_topic_keep(rkt);
                         break;
 
@@ -601,6 +631,8 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                         break;
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
+                case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
+                        timestamp_exact = vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = va_arg(ap, int64_t);
                         break;
 
@@ -640,15 +672,18 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
 
         va_end(ap);
 
-        if (unlikely(!rkt))
-                return RD_KAFKA_RESP_ERR__INVALID_ARG;
+        if (unlikely(!rkt)) {
+                if (hdrs)
+                        rd_kafka_headers_destroy(hdrs);
+                return err ? err : RD_KAFKA_RESP_ERR__INVALID_ARG;
+        }
 
         if (likely(!err))
                 rkm = rd_kafka_msg_new0(
                     rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
                     rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len,
                     rkm->rkm_opaque, &err, NULL, app_hdrs ? app_hdrs : hdrs,
-                    rkm->rkm_timestamp, rd_clock());
+                    rkm->rkm_timestamp, timestamp_exact, rd_clock());
 
         if (unlikely(err)) {
                 rd_kafka_topic_destroy0(rkt);
@@ -730,6 +765,13 @@ int rd_kafka_produce_batch(rd_kafka_topic_t *app_rkt,
         rd_kafka_topic_t *rkt   = rd_kafka_topic_proper(app_rkt);
         rd_kafka_toppar_t *rktp = NULL;
 
+        if (unlikely(!rkt)) {
+                all_err = rd_kafka_last_error();
+                for (i = 0; i < message_cnt; i++)
+                        rkmessages[i].err = all_err;
+                return 0;
+        }
+
         /* Propagated per-message below */
         all_err = rd_kafka_check_produce(rkt->rkt_rk, NULL);
 
@@ -763,7 +805,7 @@ int rd_kafka_produce_batch(rd_kafka_topic_t *app_rkt,
                     msgflags, rkmessages[i].payload, rkmessages[i].len,
                     rkmessages[i].key, rkmessages[i].key_len,
                     rkmessages[i]._private, &rkmessages[i].err, NULL, NULL,
-                    utc_now, now);
+                    utc_now, rd_false, now);
                 if (unlikely(!rkm)) {
                         if (rkmessages[i].err == RD_KAFKA_RESP_ERR__QUEUE_FULL)
                                 all_err = rkmessages[i].err;
@@ -1961,6 +2003,7 @@ rd_kafka_Produce_result_t *rd_kafka_Produce_result_new(int64_t offset,
 }
 
 void rd_kafka_Produce_result_destroy(rd_kafka_Produce_result_t *result) {
+        rd_free(result->reply);
         if (result->record_errors) {
                 int32_t i;
                 for (i = 0; i < result->record_errors_cnt; i++) {
@@ -1976,6 +2019,7 @@ rd_kafka_Produce_result_t *
 rd_kafka_Produce_result_copy(const rd_kafka_Produce_result_t *result) {
         rd_kafka_Produce_result_t *ret = rd_calloc(1, sizeof(*ret));
         *ret                           = *result;
+        ret->reply = rd_kafka_broker_reply_copy(result->reply);
         if (result->errstr)
                 ret->errstr = rd_strdup(result->errstr);
         if (result->record_errors) {
@@ -2616,4 +2660,9 @@ int unittest_msg(void) {
             (const struct ut_msg_range[]) {{1, 199999}, {0, 0}});
 
         return fails;
+}
+
+const rd_kafka_broker_reply_t *
+rd_kafka_message_broker_reply(const rd_kafka_message_t *message) {
+        return rd_kafka_message2msg((rd_kafka_message_t *)message)->rkm_broker_reply;
 }

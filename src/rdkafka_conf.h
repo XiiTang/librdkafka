@@ -235,6 +235,7 @@ struct rd_kafka_conf_s {
         int metadata_refresh_fast_interval_ms;
         int metadata_refresh_sparse;
         int metadata_max_age_ms;
+        int metadata_cache_interest;
         int metadata_propagation_max_ms;
         int debug;
         int broker_addr_ttl;
@@ -246,6 +247,11 @@ struct rd_kafka_conf_s {
         int socket_keepalive;
         int socket_nagle_disable;
         int socket_max_fails;
+        int broker_population_max;
+        int partition_population_max;
+        int (*runtime_connect_cb)(int, const char *, uint64_t, void *);
+        rd_kafka_runtime_sasl_cb_t runtime_sasl_cb;
+        int (*runtime_sasl_admit_cb)(const char *, void *);
         char *client_id_str;
         char *brokerlist;
         int stats_interval_ms;
@@ -426,6 +432,8 @@ struct rd_kafka_conf_s {
          */
         int check_crcs;
         int queued_min_msgs;
+        int enable_consumer_record_queue;
+        int consumer_partition_conditions;
         int queued_max_msg_kbytes;
         int64_t queued_max_msg_bytes;
         int fetch_wait_max_ms;

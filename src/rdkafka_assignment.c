@@ -391,7 +391,9 @@ static void rd_kafka_assignment_request_stop(rd_kafka_assignment_t *assignment,
                 return;
 
         rd_assert(assignment->started_cnt > 0);
+        rd_kafka_toppar_lock(rktp);
         rktp->rktp_wait_stop = rd_true;
+        rd_kafka_toppar_unlock(rktp);
         assignment->wait_stop_cnt++;
         rd_kafka_toppar_op_fetch_stop(rktp, RD_KAFKA_REPLYQ(stop_replyq, 0));
 }
@@ -406,7 +408,9 @@ static void rd_kafka_assignment_complete_stop(rd_kafka_assignment_t *assignment,
         assignment->wait_stop_cnt--;
 
         rd_assert(rktp->rktp_wait_stop);
+        rd_kafka_toppar_lock(rktp);
         rktp->rktp_wait_stop = rd_false;
+        rd_kafka_toppar_unlock(rktp);
 
         rd_assert(rktp->rktp_started);
         rktp->rktp_started = rd_false;
@@ -482,6 +486,9 @@ static int rd_kafka_assignment_serve_removals0(rd_kafka_t *rk,
                 rktp->rktp_flags &= ~RD_KAFKA_TOPPAR_F_ASSIGNED;
 
                 rd_kafka_toppar_unlock(rktp);
+
+                if (rk->rk_consumer.recordq)
+                        rd_kafka_toppar_recordq_remove(rktp);
 
                 rd_kafka_dbg(rk, CGRP, "REMOVE",
                              "Removing %s [%" PRId32
@@ -601,7 +608,8 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                          * auto.offset.reset.
                          *
                          * Start fetcher for partition and forward partition's
-                         * fetchq to consumer group's queue. */
+                         * fetchq to the group queue unless the assignment
+                         * already owns its separate record route. */
 
                         rd_kafka_dbg(rk, CGRP, "SRVPEND",
                                      "Starting pending assigned partition "
@@ -624,7 +632,8 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
                         rd_kafka_toppar_op_fetch_start(
                             rktp,
                             rd_kafka_topic_partition_get_fetch_pos(rktpar),
-                            rk->rk_consumer.q, RD_KAFKA_NO_REPLYQ);
+                            rk->rk_consumer.recordq ? NULL : rk->rk_consumer.q,
+                            RD_KAFKA_NO_REPLYQ);
 
 
                 } else if (can_query_offsets) {
@@ -1001,11 +1010,15 @@ rd_kafka_assignment_add(rd_kafka_t *rk,
                 if (rktpar->offset == RD_KAFKA_OFFSET_INVALID)
                         rktpar->offset = RD_KAFKA_OFFSET_STORED;
 
-                /* Get toppar object for each partition.
-                 * This is to make sure the rktp stays alive while unassigning
-                 * any previous assignment in the call to
-                 * assignment_clear() below. */
-                rd_kafka_topic_partition_ensure_toppar(rk, rktpar, rd_true);
+                /* Obtain every handle before the mark/use pass below.
+                 * Creation admits each actual handle at its native entry;
+                 * refusal can leave admitted local handles, but no missing
+                 * handle is marked or used as an assignment. */
+                if (!rd_kafka_topic_partition_ensure_toppar(rk, rktpar, rd_true))
+                        return rd_kafka_error_new(
+                            RD_KAFKA_RESP_ERR__PARTITION_POPULATION,
+                            "Assignment exceeds partition.population.max %d",
+                            rk->rk_conf.partition_population_max);
         }
 
         /* Mark all partition objects as assigned and reset the stored
@@ -1020,6 +1033,12 @@ rd_kafka_assignment_add(rd_kafka_t *rk,
 
                 rd_assert(!(rktp->rktp_flags & RD_KAFKA_TOPPAR_F_ASSIGNED));
                 rktp->rktp_flags |= RD_KAFKA_TOPPAR_F_ASSIGNED;
+
+                /* An accepted assignment can receive partition notices
+                 * while waiting for an offset, even if Fetch never starts. */
+                if (rk->rk_consumer.recordq)
+                        rd_kafka_q_fwd_set(rktp->rktp_fetchq,
+                                           rk->rk_consumer.recordq);
 
                 /* Reset the stored offset to INVALID to avoid the race
                  * condition described in rdkafka_offset.h */
