@@ -537,9 +537,10 @@ unchanged) stops both enqueues:
   error in the new `rktp_offset_query_err` and enqueues nothing; when the
   reset recovered from a cached start (fetch state `ACTIVE`) the explanatory
   error is a debug log only. When the reset stops the partition in
-  `FETCH_RESET_ERROR`, the consumer receives both `AUTO_OFFSET_RESET` and the
-  original lookup error. The temporary branch records its error while its
-  retry is pending.
+  `FETCH_RESET_ERROR`, librdkafka queues both `AUTO_OFFSET_RESET` and the
+  original lookup error. Replacing the stopped state can remove pending
+  notices before polling. See **Terminal offset reset stays recoverable**
+  below. The temporary branch records its error while its retry is pending.
 
 `rktp_offset_query_err` is written under the partition lock and cleared only
 when the start is resolved, stopped or replaced: in
