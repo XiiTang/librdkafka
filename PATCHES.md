@@ -536,9 +536,9 @@ unchanged) stops both enqueues:
   that leaves the partition in `OFFSET_QUERY` or `OFFSET_WAIT` it records the
   error in the new `rktp_offset_query_err` and enqueues nothing; when the
   reset recovered from a cached start (fetch state `ACTIVE`) the explanatory
-  error is a debug log only; when it stopped the partition (`NONE`, under
-  `auto.offset.reset=error`) the `AUTO_OFFSET_RESET` and explanatory events
-  are sent once as upstream. The temporary branch records its error while its
+  error is a debug log only. When the reset stops the partition in
+  `FETCH_RESET_ERROR`, the consumer receives both `AUTO_OFFSET_RESET` and the
+  original lookup error. The temporary branch records its error while its
   retry is pending.
 
 `rktp_offset_query_err` is written under the partition lock and cleared only
@@ -690,7 +690,9 @@ consume books progress only for a successful `RD_KAFKA_OP_FETCH`, so an error
 notice (EOF, either reset notice) no longer advances the application position.
 Only its CHANGELOG hunk was dropped.
 
-**A Stored Seek is refused before a version is issued.** Upstream also refuses
+**A Stored Seek is refused before a version is issued.** A list Seek first
+looks up the partition handle. A missing handle gives `_UNKNOWN_PARTITION`.
+For a known partition, upstream also refuses
 `RD_KAFKA_OFFSET_STORED` with `_INVALID_ARG`, but in the Seek handler
 (`rd_kafka_toppar_seek`), after `rd_kafka_toppar_op_seek` has issued the new
 version barrier. The refused Seek therefore still makes dequeue discard the
@@ -708,8 +710,9 @@ marked terminal (`rd_kafka_consumer_err_terminal`), survives the version
 purge (`rd_kafka_q_purge_toppar_version` stops at terminal notices) and is
 retired only by an accepted start, stop or Seek, which follow the forwarding
 chain. Seek accepts the state unless a stop is pending (`_STATE`). Upstream's
-error path purges the notice with every barrier; this keeps one notice per
-terminal state and removes it when the state is replaced.
+error path purges the notice with each barrier. Here terminal notices remain
+until the state is replaced. A failed start can queue both reset and lookup
+errors.
 
 **Fetch replies and definitive Fetch resets apply only to the current
 position.** Upstream checks the broker and fetch version before the reply is
