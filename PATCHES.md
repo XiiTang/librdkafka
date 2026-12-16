@@ -817,3 +817,12 @@ Other error, retry and timeout handling is unchanged.
 The wrapper's kafka_group_list_uses_the_complete_listed_id_and_member_text
 captures both requested IDs and checks distinct member suffixes.
 group_and_member_text_are_fallible checks full UTF-8 fields.
+
+## Boundless #2441 · flexible SaslAuthenticate
+
+Kafka connections to brokers offering only SaslAuthenticate v2 need a
+flexible frame. Select up to v2 and use the versioned bytes codec and tag
+reader. Keep handshake selection and the SASL exchange unchanged. Remove
+when upstream supports v2. Exercise kafka_flexible_authentication in the
+wrapper and in_place_sasl_reauthentication and kafka_connect_preserves_authentication
+in Boundless.

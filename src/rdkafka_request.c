@@ -3497,6 +3497,7 @@ void rd_kafka_handle_SaslAuthenticate(rd_kafka_t *rk,
                                       void *opaque) {
         const int log_decode_errors = LOG_ERR;
         int16_t error_code;
+        int64_t session_lifetime_ms = 0;
         rd_kafka_broker_reply_t *reply = NULL;
         rd_kafkap_str_t error_str;
         rd_kafkap_bytes_t auth_data;
@@ -3514,6 +3515,11 @@ void rd_kafka_handle_SaslAuthenticate(rd_kafka_t *rk,
 
         rd_kafka_buf_read_i16(rkbuf, &error_code);
         rd_kafka_buf_read_str(rkbuf, &error_str);
+
+        rd_kafka_buf_read_kbytes(rkbuf, &auth_data);
+        if (request->rkbuf_reqhdr.ApiVersion >= 1)
+                rd_kafka_buf_read_i64(rkbuf, &session_lifetime_ms);
+        rd_kafka_buf_skip_tags(rkbuf);
 
         if (error_code) {
                 reply = rd_kafka_broker_reply_new(
@@ -3535,12 +3541,7 @@ void rd_kafka_handle_SaslAuthenticate(rd_kafka_t *rk,
                 goto err;
         }
 
-        rd_kafka_buf_read_kbytes(rkbuf, &auth_data);
-
         if (request->rkbuf_reqhdr.ApiVersion >= 1) {
-                int64_t session_lifetime_ms;
-                rd_kafka_buf_read_i64(rkbuf, &session_lifetime_ms);
-
                 if (session_lifetime_ms)
                         rd_kafka_dbg(
                             rk, SECURITY, "REAUTH",
@@ -3586,21 +3587,25 @@ void rd_kafka_SaslAuthenticateRequest(rd_kafka_broker_t *rkb,
         int16_t ApiVersion;
         int features;
 
-        rkbuf = rd_kafka_buf_new_request(rkb, RD_KAFKAP_SaslAuthenticate, 0, 0);
+        rd_kafkap_bytes_t token = { .len = (int32_t)size,
+                                    .data = buf ? buf : "" };
+
+        ApiVersion = rd_kafka_broker_ApiVersion_supported(
+            rkb, RD_KAFKAP_SaslAuthenticate, 0, 2, &features);
+        rkbuf = rd_kafka_buf_new_flexver_request(
+            rkb, RD_KAFKAP_SaslAuthenticate, 0, 0, ApiVersion >= 2);
 
         /* Should be sent before any other requests since it is part of
          * the initial connection handshake. */
         rkbuf->rkbuf_prio = RD_KAFKA_PRIO_FLASH;
 
         /* Broker does not support -1 (Null) for this field */
-        rd_kafka_buf_write_bytes(rkbuf, buf ? buf : "", size);
+        rd_kafka_buf_write_kbytes(rkbuf, &token);
 
         /* There are no errors that can be retried, instead
          * close down the connection and reconnect on failure. */
         rkbuf->rkbuf_max_retries = RD_KAFKA_REQUEST_NO_RETRIES;
 
-        ApiVersion = rd_kafka_broker_ApiVersion_supported(
-            rkb, RD_KAFKAP_SaslAuthenticate, 0, 1, &features);
         rd_kafka_buf_ApiVersion_set(rkbuf, ApiVersion, 0);
 
         if (replyq.q)
