@@ -849,3 +849,22 @@ The rust-rdkafka test joined_offsets_require_txn_offset_commit_v3 checks
 that v2 sends no offset commit and allows abort after AddOffsetsToTxn,
 and that v3 sends membership and commits. Retire the patch when upstream
 prevents this downgrade.
+
+## Boundless #2439, #2441, #2096 · reply attribution
+
+In operations.rs, alter_configs relies on an empty BROKER reply name
+identifying cluster defaults. A null name or one containing NUL cannot
+match the C string supplied for an AlterConfigs resource. Fail parsing
+as for an unexpected resource before a truncated name can match.
+admin_default_requires_an_empty_reply_name checks a leading NUL and
+a refusal for the empty name. The Boundless test
+kafka_configuration_writes_keep_counted_values_and_broker_destinations
+distinguishes that refusal from broker zero.
+
+Keep the upstream SASL refusal order for kafka_connect. After the code
+and message, return an authentication failure before decoding success
+fields, even if the lifetime is missing. Flexible success still reads
+the token, lifetime and tags. Retry and timeout handling is unchanged.
+
+kafka_group_list_rejects_null_id_before_describe verifies that a null ID
+in ListGroups returns the broker's parse error and sends no DescribeGroups.

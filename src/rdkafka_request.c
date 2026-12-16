@@ -3516,11 +3516,6 @@ void rd_kafka_handle_SaslAuthenticate(rd_kafka_t *rk,
         rd_kafka_buf_read_i16(rkbuf, &error_code);
         rd_kafka_buf_read_str(rkbuf, &error_str);
 
-        rd_kafka_buf_read_kbytes(rkbuf, &auth_data);
-        if (request->rkbuf_reqhdr.ApiVersion >= 1)
-                rd_kafka_buf_read_i64(rkbuf, &session_lifetime_ms);
-        rd_kafka_buf_skip_tags(rkbuf);
-
         if (error_code) {
                 reply = rd_kafka_broker_reply_new(
                     rkb, request, error_code, RD_KAFKA_REPLY_AUTHENTICATION,
@@ -3540,6 +3535,11 @@ void rd_kafka_handle_SaslAuthenticate(rd_kafka_t *rk,
                             RD_KAFKAP_STR_PR(&error_str));
                 goto err;
         }
+
+        rd_kafka_buf_read_kbytes(rkbuf, &auth_data);
+        if (request->rkbuf_reqhdr.ApiVersion >= 1)
+                rd_kafka_buf_read_i64(rkbuf, &session_lifetime_ms);
+        rd_kafka_buf_skip_tags(rkbuf);
 
         if (request->rkbuf_reqhdr.ApiVersion >= 1) {
                 if (session_lifetime_ms)
