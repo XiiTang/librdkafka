@@ -835,3 +835,17 @@ BROKER resource as cluster defaults without converting it to broker zero.
 Keep the single named broker restriction. Remove when equivalent upstream
 interfaces are available. The wrapper test admin_counted_configs_and_broker_defaults
 captures both requests and checks the returned default resource.
+
+## Boundless #2425 · transactional consumer offsets
+
+Boundless src/protocols/kafka/operations.rs sends live consumer metadata
+with SendOffsetsToTransaction. Upstream librdkafka can negotiate
+TxnOffsetCommit v0–2 and silently omit the generation, member or instance.
+Require v3 when any of these is present. Keep group-only negotiation and
+the existing unsupported-version error path, including its abort requirement.
+Timeouts, retries and shutdown are unchanged.
+
+The rust-rdkafka test joined_offsets_require_txn_offset_commit_v3 checks
+that v2 sends no offset commit and allows abort after AddOffsetsToTxn,
+and that v3 sends membership and commits. Retire the patch when upstream
+prevents this downgrade.

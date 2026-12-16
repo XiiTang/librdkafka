@@ -1570,6 +1570,12 @@ static void rd_kafka_txn_handle_TxnOffsetCommit(rd_kafka_t *rk,
 
         *errstr = '\0';
 
+        if (err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE)
+                rd_snprintf(errstr, sizeof(errstr),
+                            "Coordinator does not support the required "
+                            "TxnOffsetCommit version (group membership "
+                            "requires v3)");
+
         if (err)
                 goto done;
 
@@ -1771,7 +1777,10 @@ rd_kafka_txn_send_TxnOffsetCommitRequest(rd_kafka_broker_t *rkb,
         }
 
         ApiVersion = rd_kafka_broker_ApiVersion_supported(
-            rkb, RD_KAFKAP_TxnOffsetCommit, 0, 3, NULL);
+            rkb, RD_KAFKAP_TxnOffsetCommit,
+            (cgmetadata->generation_id != -1 || *cgmetadata->member_id ||
+             cgmetadata->group_instance_id) ? 3 : 0,
+            3, NULL);
         if (ApiVersion == -1) {
                 /* Do not free the rko, it is passed as the reply_opaque
                  * on the reply queue by coord_req_fsm() when we return
