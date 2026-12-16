@@ -826,3 +826,12 @@ reader. Keep handshake selection and the SASL exchange unchanged. Remove
 when upstream supports v2. Exercise kafka_flexible_authentication in the
 wrapper and in_place_sasl_reauthentication and kafka_connect_preserves_authentication
 in Boundless.
+
+## Boundless #2440, #2451, #2439 · administrative writes
+
+CreateTopics and AlterConfigs accept counted keys and nullable values.
+Carry their lengths through copying and serialization. Route the empty
+BROKER resource as cluster defaults without converting it to broker zero.
+Keep the single named broker restriction. Remove when equivalent upstream
+interfaces are available. The wrapper test admin_counted_configs_and_broker_defaults
+captures both requests and checks the returned default resource.

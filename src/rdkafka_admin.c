@@ -2030,15 +2030,18 @@ rd_kafka_NewTopic_set_replica_assignment(rd_kafka_NewTopic_t *new_topic,
 /**
  * @brief Generic constructor of ConfigEntry which is also added to \p rl
  */
+static rd_kafka_ConfigEntry_t *
+rd_kafka_ConfigEntry_new0(const char *name, size_t name_len,
+                          const char *value, size_t value_len);
+
 static rd_kafka_resp_err_t
-rd_kafka_admin_add_config0(rd_list_t *rl, const char *name, const char *value) {
-        rd_kafka_ConfigEntry_t *entry;
+rd_kafka_admin_add_config0(rd_list_t *rl, const char *name, size_t name_len,
+                           const char *value, size_t value_len) {
+        rd_kafka_ConfigEntry_t *entry =
+            rd_kafka_ConfigEntry_new0(name, name_len, value, value_len);
 
-        if (!name)
+        if (!entry)
                 return RD_KAFKA_RESP_ERR__INVALID_ARG;
-
-        entry     = rd_calloc(1, sizeof(*entry));
-        entry->kv = rd_strtup_new(name, value);
 
         rd_list_add(rl, entry);
 
@@ -2062,8 +2065,7 @@ rd_kafka_admin_incremental_add_config0(rd_list_t *rl,
                                           "Config name is required");
         }
 
-        entry            = rd_calloc(1, sizeof(*entry));
-        entry->kv        = rd_strtup_new(name, value);
+        entry = rd_kafka_ConfigEntry_new0(name, -1, value, -1);
         entry->a.op_type = op_type;
 
         rd_list_add(rl, entry);
@@ -2075,7 +2077,14 @@ rd_kafka_admin_incremental_add_config0(rd_list_t *rl,
 rd_kafka_resp_err_t rd_kafka_NewTopic_set_config(rd_kafka_NewTopic_t *new_topic,
                                                  const char *name,
                                                  const char *value) {
-        return rd_kafka_admin_add_config0(&new_topic->config, name, value);
+        return rd_kafka_NewTopic_set_config_bytes(new_topic, name, -1, value, -1);
+}
+
+rd_kafka_resp_err_t
+rd_kafka_NewTopic_set_config_bytes(rd_kafka_NewTopic_t *new_topic,
+    const char *name, size_t name_len, const char *value, size_t value_len) {
+        return rd_kafka_admin_add_config0(&new_topic->config, name, name_len,
+                                          value, value_len);
 }
 
 
@@ -2810,6 +2819,8 @@ static rd_kafka_ConfigEntry_t *rd_kafka_ConfigEntry_new0(const char *name,
 
         entry     = rd_calloc(1, sizeof(*entry));
         entry->kv = rd_strtup_new0(name, name_len, value, value_len);
+        entry->name_len = name_len;
+        entry->value_len = value_len;
 
         rd_list_init(&entry->synonyms, 0, rd_kafka_ConfigEntry_free);
 
@@ -2817,15 +2828,6 @@ static rd_kafka_ConfigEntry_t *rd_kafka_ConfigEntry_new0(const char *name,
 
         return entry;
 }
-
-/**
- * @sa rd_kafka_ConfigEntry_new0
- */
-static rd_kafka_ConfigEntry_t *rd_kafka_ConfigEntry_new(const char *name,
-                                                        const char *value) {
-        return rd_kafka_ConfigEntry_new0(name, -1, value, -1);
-}
-
 
 
 /**
@@ -2835,7 +2837,8 @@ static rd_kafka_ConfigEntry_t *
 rd_kafka_ConfigEntry_copy(const rd_kafka_ConfigEntry_t *src) {
         rd_kafka_ConfigEntry_t *dst;
 
-        dst    = rd_kafka_ConfigEntry_new(src->kv->name, src->kv->value);
+        dst = rd_kafka_ConfigEntry_new0(src->kv->name, src->name_len,
+                                        src->kv->value, src->value_len);
         dst->a = src->a;
 
         rd_list_destroy(&dst->synonyms); /* created in .._new() */
@@ -2992,7 +2995,8 @@ rd_kafka_ConfigResource_new(rd_kafka_ResourceType_t restype,
         rd_kafka_ConfigResource_t *config;
         size_t namesz = resname ? strlen(resname) : 0;
 
-        if (!namesz || (int)restype < 0)
+        if (!resname || (!namesz && restype != RD_KAFKA_RESOURCE_BROKER) ||
+            (int)restype < 0)
                 return NULL;
 
         config       = rd_calloc(1, sizeof(*config) + namesz + 1);
@@ -3068,7 +3072,14 @@ rd_kafka_ConfigResource_set_config(rd_kafka_ConfigResource_t *config,
         if (!name || !*name || !value)
                 return RD_KAFKA_RESP_ERR__INVALID_ARG;
 
-        return rd_kafka_admin_add_config0(&config->config, name, value);
+        return rd_kafka_ConfigResource_set_config_bytes(config, name, -1, value, -1);
+}
+
+rd_kafka_resp_err_t
+rd_kafka_ConfigResource_set_config_bytes(rd_kafka_ConfigResource_t *config,
+    const char *name, size_t name_len, const char *value, size_t value_len) {
+        return rd_kafka_admin_add_config0(&config->config, name, name_len,
+                                          value, value_len);
 }
 
 
@@ -3163,7 +3174,8 @@ rd_kafka_ConfigResource_get_single_broker_id(const rd_list_t *configs,
                 char *endptr;
                 long int r;
 
-                if (config->restype != RD_KAFKA_RESOURCE_BROKER)
+                if (config->restype != RD_KAFKA_RESOURCE_BROKER ||
+                    !*config->name)
                         continue;
 
                 if (broker_id != RD_KAFKA_ADMIN_TARGET_CONTROLLER) {

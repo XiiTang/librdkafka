@@ -215,6 +215,7 @@ struct rd_kafka_NewPartitions_s {
  */
 
 struct rd_kafka_ConfigEntry_s {
+        size_t name_len, value_len; /* -1 for C strings */
         rd_strtup_t *kv; /**< Name/Value pair */
 
         /* Response */

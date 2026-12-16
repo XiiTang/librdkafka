@@ -5322,9 +5322,11 @@ rd_kafka_CreateTopicsRequest(rd_kafka_broker_t *rkb,
 
                 RD_LIST_FOREACH(entry, &newt->config, ei) {
                         /* config_name */
-                        rd_kafka_buf_write_str(rkbuf, entry->kv->name, -1);
+                        rd_kafka_buf_write_str(rkbuf, entry->kv->name,
+                                               entry->name_len);
                         /* config_value (nullable) */
-                        rd_kafka_buf_write_str(rkbuf, entry->kv->value, -1);
+                        rd_kafka_buf_write_str(rkbuf, entry->kv->value,
+                                               entry->value_len);
                 }
         }
 
@@ -5667,9 +5669,11 @@ rd_kafka_AlterConfigsRequest(rd_kafka_broker_t *rkb,
 
                 RD_LIST_FOREACH(entry, &config->config, ei) {
                         /* Name */
-                        rd_kafka_buf_write_str(rkbuf, entry->kv->name, -1);
+                        rd_kafka_buf_write_str(rkbuf, entry->kv->name,
+                                               entry->name_len);
                         /* Value (nullable) */
-                        rd_kafka_buf_write_str(rkbuf, entry->kv->value, -1);
+                        rd_kafka_buf_write_str(rkbuf, entry->kv->value,
+                                               entry->value_len);
 
                         rd_kafka_buf_write_tags_empty(rkbuf);
                 }

@@ -8714,6 +8714,12 @@ rd_kafka_NewTopic_set_config(rd_kafka_NewTopic_t *new_topic,
                              const char *name,
                              const char *value);
 
+/** Set a counted key and nullable value. A null pointer means null. */
+RD_EXPORT
+rd_kafka_resp_err_t
+rd_kafka_NewTopic_set_config_bytes(rd_kafka_NewTopic_t *new_topic,
+    const char *name, size_t name_len, const char *value, size_t value_len);
+
 
 /**
  * @brief Create topics in cluster as specified by the \p new_topics
@@ -9182,6 +9188,12 @@ RD_EXPORT rd_kafka_resp_err_t
 rd_kafka_ConfigResource_set_config(rd_kafka_ConfigResource_t *config,
                                    const char *name,
                                    const char *value);
+
+/** Set a counted key and nullable value. A null pointer means null. */
+RD_EXPORT
+rd_kafka_resp_err_t
+rd_kafka_ConfigResource_set_config_bytes(rd_kafka_ConfigResource_t *config,
+    const char *name, size_t name_len, const char *value, size_t value_len);
 
 
 /**
