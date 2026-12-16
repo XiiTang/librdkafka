@@ -3276,10 +3276,11 @@ rd_kafka_AlterConfigsResponse_parse(rd_kafka_op_t *rko_req,
                 rd_kafka_buf_read_i8(reply, &config_resource_type);
                 rd_kafka_buf_read_str(reply, &kres_name);
                 /* The empty BROKER name denotes cluster defaults. */
-                if (RD_KAFKAP_STR_IS_NULL(&kres_name) ||
-                    memchr(kres_name.str, 0, RD_KAFKAP_STR_LEN(&kres_name)))
+                if (config_resource_type == RD_KAFKA_CONFIG_RESOURCE_BROKER &&
+                    (RD_KAFKAP_STR_IS_NULL(&kres_name) ||
+                     (kres_name.len > 0 && kres_name.str[0] == 0)))
                         rd_kafka_buf_parse_fail(
-                            reply, "Unmatched AlterConfigs resource name");
+                            reply, "Invalid AlterConfigs default broker name");
                 RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
                 rd_kafka_buf_skip_tags(reply);
 

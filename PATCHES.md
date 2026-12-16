@@ -852,12 +852,17 @@ prevents this downgrade.
 
 ## Boundless #2439, #2441, #2096 · reply attribution
 
-In operations.rs, alter_configs relies on an empty BROKER reply name
-identifying cluster defaults. A null name or one containing NUL cannot
-match the C string supplied for an AlterConfigs resource. Fail parsing
-as for an unexpected resource before a truncated name can match.
-admin_default_requires_an_empty_reply_name checks a leading NUL and
-a refusal for the empty name. The Boundless test
+Boundless src/protocols/kafka/operations.rs uses an empty BROKER name
+for cluster defaults in alter_configs. Upstream rejects empty names.
+Only an actual zero-length BROKER reply may match the new default.
+A null BROKER name or a nonempty one starting with NUL takes the
+unexpected-resource parse error before C string conversion. Named
+resources keep upstream matching, including the truncation tracked in
+[Boundless #2453](https://github.com/XiiTang/Boundless/issues/2453).
+Retry and timeout handling is unchanged.
+
+admin_default_requires_an_empty_reply_name checks both invalid names
+and a refusal for the empty name. The Boundless test
 kafka_configuration_writes_keep_counted_values_and_broker_destinations
 distinguishes that refusal from broker zero.
 
