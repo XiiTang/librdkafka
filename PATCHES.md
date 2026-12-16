@@ -802,3 +802,18 @@ way and are not caused by these patches: `0104` "with follower down" close
 timeout (Boundless #450) and `0160` `test_cache_regex_subscription` timeout
 (Boundless #1676). Boundless's Kafka module with real peers passed 270 tests
 including its kafka-2 regressions (`rt-72c3b79623e245e8981824b98e26c2be`).
+
+## Boundless #2096 · counted group text
+
+[Upstream #5717](https://github.com/confluentinc/librdkafka/issues/5717)
+reports truncated client IDs. In addition, the ListGroups follow-up can ask
+DescribeGroups for a different group when the listed ID contains NUL.
+Boundless Kafka list_groups in operations.rs needs the original identity and
+complete member text. Carry the listed slices through request construction
+and retain byte lengths for group and member strings through Rust decoding.
+A null listed ID fails that broker's result before targeting another group.
+Other error, retry and timeout handling is unchanged.
+
+The wrapper's kafka_group_list_uses_the_complete_listed_id_and_member_text
+captures both requested IDs and checks distinct member suffixes.
+group_and_member_text_are_fallible checks full UTF-8 fields.

@@ -7036,6 +7036,16 @@ rd_kafka_consumer_group_type_code(const char *name) {
         return RD_KAFKA_CONSUMER_GROUP_TYPE_UNKNOWN;
 }
 
+/* Group text is counted UTF-8. strndup stops at embedded zeroes. */
+static char *rd_kafka_group_text(const rd_kafkap_str_t *text, size_t *len) {
+        char *copy;
+        *len = (size_t)RD_KAFKAP_STR_LEN(text);
+        copy = rd_malloc(*len + 1);
+        memcpy(copy, text->str, *len);
+        copy[*len] = 0;
+        return copy;
+}
+
 static void rd_kafka_DescribeGroups_resp_cb(rd_kafka_t *rk,
                                             rd_kafka_broker_t *rkb,
                                             rd_kafka_resp_err_t err,
@@ -7099,10 +7109,11 @@ static void rd_kafka_DescribeGroups_resp_cb(rd_kafka_t *rk,
                                     rkb, request, ErrorCode, RD_KAFKA_REPLY_GROUP,
                                     Group.str, len, RD_KAFKA_PARTITION_UA, 0, NULL, 0);
                         gi->group = name->name;
+                        gi->group_len = len;
                 }
-                gi->state         = RD_KAFKAP_STR_DUP(&GroupState);
-                gi->protocol_type = RD_KAFKAP_STR_DUP(&ProtoType);
-                gi->protocol      = RD_KAFKAP_STR_DUP(&Proto);
+                gi->state = rd_kafka_group_text(&GroupState, &gi->state_len);
+                gi->protocol_type = rd_kafka_group_text(&ProtoType, &gi->protocol_type_len);
+                gi->protocol = rd_kafka_group_text(&Proto, &gi->protocol_len);
 
                 if (MemberCnt > 0)
                         gi->members =
@@ -7129,9 +7140,9 @@ static void rd_kafka_DescribeGroups_resp_cb(rd_kafka_t *rk,
                                 err = RD_KAFKA_RESP_ERR__BAD_MSG;
                                 goto err;
                         }
-                        mi->member_id   = RD_KAFKAP_STR_DUP(&MemberId);
-                        mi->client_id   = RD_KAFKAP_STR_DUP(&ClientId);
-                        mi->client_host = RD_KAFKAP_STR_DUP(&ClientHost);
+                        mi->member_id = rd_kafka_group_text(&MemberId, &mi->member_id_len);
+                        mi->client_id = rd_kafka_group_text(&ClientId, &mi->client_id_len);
+                        mi->client_host = rd_kafka_group_text(&ClientHost, &mi->client_host_len);
 
                         if (RD_KAFKAP_BYTES_LEN(&Meta) == 0) {
                                 mi->member_metadata_size = 0;
@@ -7188,7 +7199,7 @@ static void rd_kafka_ListGroups_resp_cb(rd_kafka_t *rk,
         struct list_groups_state *state;
         const int log_decode_errors = LOG_ERR;
         int16_t ErrorCode;
-        char **grps = NULL;
+        rd_kafkap_str_t *grps = NULL;
         rd_kafka_broker_reply_t *wire_reply = NULL;
         int cnt, grpcnt, i = 0;
 
@@ -7233,11 +7244,16 @@ static void rd_kafka_ListGroups_resp_cb(rd_kafka_t *rk,
                 rd_kafka_buf_read_str(reply, &grp);
                 rd_kafka_buf_read_str(reply, &proto);
 
+                if (RD_KAFKAP_STR_IS_NULL(&grp)) {
+                        err = RD_KAFKA_RESP_ERR__BAD_MSG;
+                        rd_free(grps);
+                        goto err;
+                }
                 if (state->desired_group &&
                     rd_kafkap_str_cmp_str(&grp, state->desired_group))
                         continue;
 
-                grps[i++] = RD_KAFKAP_STR_DUP(&grp);
+                grps[i++] = grp;
 
                 if (i == grpcnt)
                         break;
@@ -7260,8 +7276,6 @@ static void rd_kafka_ListGroups_resp_cb(rd_kafka_t *rk,
                         rd_kafka_error_destroy(error);
                 }
 
-                while (i-- > 0)
-                        rd_free(grps[i]);
         }
 
 

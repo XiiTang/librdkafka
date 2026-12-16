@@ -6382,6 +6382,9 @@ struct rd_kafka_group_member_info {
         void *member_assignment;    /**< Member assignment (binary),
                                      *    format depends on \p protocol_type. */
         int member_assignment_size; /**< Member assignment size in bytes */
+        size_t member_id_len;
+        size_t client_id_len;
+        size_t client_host_len;
 };
 
 /**
@@ -6423,6 +6426,10 @@ struct rd_kafka_group_info {
         char *protocol;                         /**< Group protocol */
         struct rd_kafka_group_member_info *members; /**< Group members */
         int member_cnt;                             /**< Group member count */
+        size_t group_len;
+        size_t state_len;
+        size_t protocol_len;
+        size_t protocol_type_len;
 };
 
 /**

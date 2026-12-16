@@ -2644,7 +2644,7 @@ rd_kafka_error_t *rd_kafka_ListGroupsRequest(rd_kafka_broker_t *rkb,
 rd_kafka_error_t *
 rd_kafka_DescribeGroupsRequest(rd_kafka_broker_t *rkb,
                                int16_t max_ApiVersion,
-                               char **groups,
+                               const rd_kafkap_str_t *groups,
                                size_t group_cnt,
                                rd_bool_t include_authorized_operations,
                                rd_kafka_replyq_t replyq,
@@ -2682,7 +2682,8 @@ rd_kafka_DescribeGroupsRequest(rd_kafka_broker_t *rkb,
         of_GroupsArrayCnt = rd_kafka_buf_write_arraycnt_pos(rkbuf);
         rd_kafka_buf_finalize_arraycnt(rkbuf, of_GroupsArrayCnt, group_cnt);
         while (group_cnt-- > 0)
-                rd_kafka_buf_write_str(rkbuf, groups[group_cnt], -1);
+                rd_kafka_buf_write_str(rkbuf, groups[group_cnt].str,
+                                       groups[group_cnt].len);
 
         /* write IncludeAuthorizedOperations */
         if (ApiVersion >= 3) {

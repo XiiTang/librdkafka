@@ -8244,10 +8244,11 @@ static rd_kafka_resp_err_t rd_kafka_admin_DescribeConsumerGroupsRequest(
         rd_kafka_resp_err_t err;
         int groups_cnt          = rd_list_cnt(groups);
         rd_kafka_error_t *error = NULL;
-        char **groups_arr       = rd_calloc(groups_cnt, sizeof(*groups_arr));
+        rd_kafkap_str_t *groups_arr = rd_calloc(groups_cnt, sizeof(*groups_arr));
 
         RD_LIST_FOREACH(group, groups, i) {
-                groups_arr[i] = rd_list_elem(groups, i);
+                groups_arr[i].str = group;
+                groups_arr[i].len = (int)strlen(group);
         }
 
         include_authorized_operations =
