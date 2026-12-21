@@ -700,9 +700,9 @@ static rd_kafka_resp_err_t rd_kafka_fetch_reply_handle_partition(
                    rd_kafka_err2str(hdr.ErrorCode), hdr.HighwaterMarkOffset,
                    hdr.LastStableOffset, tver->version, fetch_version);
 
-        /* If this is the last message of the queue,
-         * signal EOF back to the application. */
-        if (end_offset == rktp->rktp_offsets.fetch_pos.offset &&
+        /* Only a successful Fetch can establish end of partition. */
+        if (hdr.ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR &&
+            end_offset == rktp->rktp_offsets.fetch_pos.offset &&
             rktp->rktp_offsets.eof_offset != end_offset) {
                 hdr.ErrorCode = RD_KAFKA_RESP_ERR__PARTITION_EOF;
                 rktp->rktp_offsets.eof_offset = end_offset;
