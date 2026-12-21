@@ -228,6 +228,26 @@ handle. The aborted suite checks linear aggregate slots, repeated PID offsets,
 next/pop and the existing Fetch count decoder at and beyond its bound. These
 focused results do not claim a complete native lane.
 
+## Runtime reply bounds
+
+When a runtime connect callback is set, a Metadata reply may carry at most
+4096 topics and partitions together, and a record at most 128 headers. Upstream
+bounds each Metadata array alone (`RD_KAFKAP_TOPICS_MAX`, 1,000,000 topics, and
+`RD_KAFKAP_PARTITIONS_MAX`, 100,000 partitions per topic) and allocates from
+those counts. It keeps a record's headers unparsed until they are read and
+then refuses more than 100,000 (`rd_kafka_msg_headers_parse`). Boundless opens its
+clients through `SuppliedTransport` in the companion rust-rdkafka fork, which
+sets the callback, so a broker reply cannot make the native client allocate
+beyond these counts inside the Boundless process. Boundless's Kafka guide
+states the Metadata bound.
+
+`rdkafka_metadata.c` counts topics, then adds each topic's partitions before
+allocating them. `rdkafka_msgset_reader.c` reads a record's header count before
+decoding its headers. Exceeding either fails the reply through upstream's
+existing `rd_kafka_buf_parse_fail` path, as a malformed reply fails, so the
+reply is not applied. Without the callback, upstream behaviour is unchanged.
+No regression test drives either bound.
+
 ## W5-D6: preserve the reply selected by the existing error owner
 
 Upstream v2.12.1 (`e1db7eaa`) reduces decoded errors to native integers and
