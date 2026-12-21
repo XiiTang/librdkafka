@@ -82,6 +82,8 @@
 
 ### Consumer fixes
 
+* Preserve Fetch partition errors at the end offset instead of reporting EOF (@XiiTang).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the
