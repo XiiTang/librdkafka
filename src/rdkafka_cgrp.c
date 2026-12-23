@@ -1037,6 +1037,7 @@ static void rd_kafka_cgrp_consumer_reset(rd_kafka_cgrp_t *rkcg) {
         if (rkcg->rkcg_group_protocol != RD_KAFKA_GROUP_PROTOCOL_CONSUMER)
                 return;
 
+        rd_kafka_metadata_cache_interest_assignment_set(rkcg->rkcg_rk, NULL);
         rkcg->rkcg_generation_id = 0;
         rd_kafka_topic_partition_list_destroy(rkcg->rkcg_current_assignment);
         RD_IF_FREE(rkcg->rkcg_target_assignment,
@@ -2986,6 +2987,8 @@ static rd_kafka_op_res_t rd_kafka_cgrp_consumer_handle_next_assignment(
                         rd_kafka_topic_partition_list_destroy(
                             rkcg->rkcg_next_target_assignment);
                         rkcg->rkcg_next_target_assignment = NULL;
+                        rd_kafka_metadata_cache_interest_assignment_set(
+                            rkcg->rkcg_rk, NULL);
                 }
 
                 rd_kafka_dbg(rkcg->rkcg_rk, CGRP, "HEARTBEAT",
@@ -3277,6 +3280,12 @@ void rd_kafka_cgrp_handle_ConsumerGroupHeartbeat(rd_kafka_t *rk,
                 }
 
                 if (assigned_topic_partitions) {
+                        /* Install the IDs before replacing the pending
+                         * assignment. Its Metadata may still be in flight.
+                         * A heartbeat without an assignment changes nothing. */
+                        if (rkcg->rkcg_flags & RD_KAFKA_CGRP_F_SUBSCRIPTION)
+                                rd_kafka_metadata_cache_interest_assignment_set(
+                                    rk, assigned_topic_partitions);
                         RD_IF_FREE(rkcg->rkcg_next_target_assignment,
                                    rd_kafka_topic_partition_list_destroy);
                         rkcg->rkcg_next_target_assignment = NULL;
@@ -3287,6 +3296,9 @@ void rd_kafka_cgrp_handle_ConsumerGroupHeartbeat(rd_kafka_t *rk,
                         } else {
                                 rd_kafka_topic_partition_list_destroy(
                                     assigned_topic_partitions);
+                                if (!rkcg->rkcg_target_assignment)
+                                        rd_kafka_metadata_cache_interest_assignment_set(
+                                            rk, NULL);
                                 assigned_topic_partitions = NULL;
                         }
                 }
@@ -3306,6 +3318,9 @@ void rd_kafka_cgrp_handle_ConsumerGroupHeartbeat(rd_kafka_t *rk,
                         rd_kafka_topic_partition_list_destroy(
                             rkcg->rkcg_target_assignment);
                         rkcg->rkcg_target_assignment = NULL;
+                        if (!rkcg->rkcg_next_target_assignment)
+                                rd_kafka_metadata_cache_interest_assignment_set(
+                                    rk, NULL);
                         rkcg->rkcg_consumer_flags &=
                             ~RD_KAFKA_CGRP_CONSUMER_F_WAIT_ACK;
 
@@ -4907,6 +4922,13 @@ rd_kafka_cgrp_incremental_assign(rd_kafka_cgrp_t *rkcg,
 
         if (rkcg->rkcg_join_state ==
             RD_KAFKA_CGRP_JOIN_STATE_WAIT_ASSIGN_CALL) {
+                /* assignment_add has acquired the handles. A partial
+                 * reconciliation still needs the remaining IDs. */
+                if (rkcg->rkcg_group_protocol ==
+                        RD_KAFKA_GROUP_PROTOCOL_CONSUMER &&
+                    !rkcg->rkcg_next_target_assignment)
+                        rd_kafka_metadata_cache_interest_assignment_set(
+                            rkcg->rkcg_rk, NULL);
                 rd_kafka_assignment_resume(rkcg->rkcg_rk,
                                            "incremental assign called");
                 rd_kafka_cgrp_set_join_state(rkcg,
@@ -5672,6 +5694,11 @@ static void rd_kafka_cgrp_revoke_all_rejoin(rd_kafka_cgrp_t *rkcg,
             unlikely(rkcg->rkcg_flags & RD_KAFKA_CGRP_F_TERMINATE);
 
 
+        if ((assignment_lost || terminating) &&
+            rkcg->rkcg_group_protocol == RD_KAFKA_GROUP_PROTOCOL_CONSUMER)
+                rd_kafka_metadata_cache_interest_assignment_set(
+                    rkcg->rkcg_rk, NULL);
+
         rd_kafka_dbg(
             rkcg->rkcg_rk, CONSUMER | RD_KAFKA_DBG_CGRP, "REBALANCE",
             "Group \"%.*s\" %s (%s) in state %s (join-state %s) "
@@ -6077,6 +6104,10 @@ rd_kafka_cgrp_subscription_set(rd_kafka_cgrp_t *rkcg,
         RD_IF_FREE(rkcg->rkcg_subscription_regex, rd_kafkap_str_destroy);
 
         rkcg->rkcg_subscription = rktparlist;
+        if (!rktparlist &&
+            rkcg->rkcg_group_protocol == RD_KAFKA_GROUP_PROTOCOL_CONSUMER)
+                rd_kafka_metadata_cache_interest_assignment_set(
+                    rkcg->rkcg_rk, NULL);
         rd_kafka_metadata_cache_interest_subscription_set(rkcg->rkcg_rk,
                                                           rktparlist);
 

@@ -286,6 +286,7 @@ struct rd_kafka_metadata_cache {
         /* metadata.cache.interest, protected by rk_lock: */
         int rkmc_full_generation; /**< Current full-reply generation,
                                    *   1..INT_MAX, 0 before the first. */
+        rd_list_t *rkmc_assignment_ids; /**< Pending KIP-848 topic IDs. */
         rd_list_t rkmc_interest_lookups; /**< In-progress leader lookup
                                           *   topics
                                           *   (rd_kafka_metadata_cache_interest_t *) */
@@ -320,6 +321,9 @@ void rd_kafka_metadata_cache_interest_release(rd_kafka_t *rk,
                                               const char *topic);
 int rd_kafka_metadata_cache_interest_sweep(rd_kafka_t *rk);
 int rd_kafka_metadata_cache_full_generation_next(rd_kafka_t *rk);
+void rd_kafka_metadata_cache_interest_assignment_set(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *assignment);
 void rd_kafka_metadata_cache_interest_subscription_set(
     rd_kafka_t *rk,
     const rd_kafka_topic_partition_list_t *subscription);

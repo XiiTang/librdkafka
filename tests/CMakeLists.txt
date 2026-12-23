@@ -169,6 +169,7 @@ set(
     0190-share_consumer_telemetry.c
     0191-ipv6_nodename_mock.c
     0192-cgrp_static_session_timeout_mock.c
+    0193-assignment_interest.c
     0160-consumer_record_queue.c
     0161-position_currency.c
     8000-idle.cpp

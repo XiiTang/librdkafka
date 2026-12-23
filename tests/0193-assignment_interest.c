@@ -1,0 +1,104 @@
+/* Boundless #2823: exercise the real coordinator's topic-ID assignments. */
+#include "test.h"
+
+static int stats(rd_kafka_t *rk, char *json, size_t len, void *opaque) {
+        const char *field = strstr(json, "\"metadata_cache_cnt\":");
+        TEST_ASSERT(field);
+        *(int *)opaque = atoi(strchr(field, ':') + 1);
+        return 0;
+}
+
+static void publish(rd_kafka_t *producer, const char *name) {
+        test_create_topic(producer, name, 1, 1);
+        test_produce_msgs_simple(producer, name, 0, 1);
+        TEST_ASSERT(!rd_kafka_flush(producer, 30000));
+}
+
+/* Start with existing records. Only create the late match after the first
+ * assignment has fetched all its records. */
+static void run_case(rd_kafka_t *producer, int interest, int literal, int regex) {
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *consumer;
+        rd_kafka_topic_partition_list_t *topics;
+        const rd_kafka_metadata_t *md;
+        char names[4][128], pattern[160];
+        int i, seen = 0, cache = -1;
+        int64_t deadline;
+        int wanted = (literal ? 1 : 0) | (regex ? 6 : 0);
+        const char *prefix = test_mk_topic_name("interest", 1);
+
+        TEST_SAY("interest=%d literal=%d regex=%d\n", interest, literal, regex);
+        for (i = 0; i < 4; i++)
+                rd_snprintf(names[i], sizeof(names[i]), "%s-%d", prefix, i);
+        rd_snprintf(pattern, sizeof(pattern), "^%s-[123]$", prefix);
+        for (i = 0; i < 3; i++)
+                publish(producer, names[i]);
+
+        test_conf_init(&conf, NULL, 0);
+        test_conf_set(conf, "metadata.cache.interest", interest ? "true" : "false");
+        test_conf_set(conf, "auto.offset.reset", "earliest");
+        test_conf_set(conf, "enable.auto.commit", "false");
+        if (test_consumer_group_protocol_classic())
+                test_conf_set(conf, "topic.metadata.refresh.interval.ms", "1000");
+        test_conf_set(conf, "statistics.interval.ms", "250");
+        rd_kafka_conf_set_opaque(conf, &cache);
+        rd_kafka_conf_set_stats_cb(conf, stats);
+        consumer = test_create_consumer(names[0], NULL, conf, NULL);
+        topics = rd_kafka_topic_partition_list_new(2);
+        if (regex)
+                rd_kafka_topic_partition_list_add(topics, pattern, RD_KAFKA_PARTITION_UA);
+        if (literal)
+                rd_kafka_topic_partition_list_add(topics, names[0], RD_KAFKA_PARTITION_UA);
+        TEST_ASSERT(!rd_kafka_subscribe(consumer, topics));
+        rd_kafka_topic_partition_list_destroy(topics);
+
+        deadline = test_clock() + 90000000;
+        while (seen != wanted) {
+                rd_kafka_message_t *msg = rd_kafka_consumer_poll(consumer, 1000);
+                TEST_ASSERT(test_clock() < deadline, "seen %d wanted %d", seen, wanted);
+                if (!msg)
+                        continue;
+                TEST_ASSERT(!msg->err, "%s", rd_kafka_message_errstr(msg));
+                for (i = 0; i < 4; i++)
+                        if (!strcmp(rd_kafka_topic_name(msg->rkt), names[i]))
+                                break;
+                TEST_ASSERT(i < 4 && (wanted & (1 << i)) &&
+                            !(seen & (1 << i)) && msg->partition == 0 &&
+                            msg->offset == 0);
+                seen |= 1 << i;
+                rd_kafka_message_destroy(msg);
+                if (seen == wanted && regex && !(wanted & 8)) {
+                        publish(producer, names[3]);
+                        wanted |= 8;
+                }
+        }
+        /* Force a full reply containing many unrelated topics. */
+        TEST_ASSERT(!rd_kafka_metadata(consumer, 1, NULL, &md, 30000));
+        TEST_ASSERT(md->topic_cnt >= 32);
+        rd_kafka_metadata_destroy(md);
+        cache = -1;
+        while (cache < 0) {
+                rd_kafka_message_t *msg = rd_kafka_consumer_poll(consumer, 1000);
+                TEST_ASSERT(test_clock() < deadline, "seen %d wanted %d", seen, wanted);
+                TEST_ASSERT(!msg);
+        }
+        TEST_ASSERT(interest ? cache <= literal + regex * 3 : cache >= 32,
+                    "cache count %d", cache);
+        test_consumer_close(consumer);
+        rd_kafka_destroy(consumer);
+}
+
+int main_0193_assignment_interest(int argc, char **argv) {
+        int i;
+        rd_kafka_t *producer = test_create_producer();
+        test_timeout_set(300);
+        for (i = 0; i < 32; i++)
+                test_create_topic(producer, test_mk_topic_name("unrelated", 1), 1, 1);
+        for (i = 0; i < 2; i++) {
+                run_case(producer, i, 1, 0);
+                run_case(producer, i, 0, 1);
+                run_case(producer, i, 1, 1);
+        }
+        rd_kafka_destroy(producer);
+        return 0;
+}

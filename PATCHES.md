@@ -622,7 +622,7 @@ its duration (`ConsumerMetadata.java`, `OffsetFetcher.java`, 4.3.1).
 
 `metadata.cache.interest` (default false) caches a reply topic only while it
 has an interest: a topic handle, the consumer group subscription (literal
-names, or regex matches stamped by the latest accepted all-topics reply), or
+names, or regex matches stamped by the latest accepted all-topics reply), a pending KIP-848 assignment ID, or
 an in-progress leader lookup. Both leader-lookup entries register their
 topics in a refcounted name list from start until reply or timeout. A reply
 topic without interest is not inserted and an existing entry for it is
@@ -925,3 +925,39 @@ of the next one. Upstream's unit tests check the helper and the queue, and
 0143 checks 40 produce retries and 40 failed heartbeats against the mock
 cluster. Retire this patch with the first upstream release that contains
 #5656. Keep the bound while the addition remains.
+
+## Boundless #2823 · Metadata during consumer assignment
+
+Boundless sets `metadata.cache.interest` in src/protocols/kafka/profile.rs.
+The consumer protocol receives topic IDs in a heartbeat before it has
+names or fetch handles. Its by-ID Metadata reply is partial. Requiring a
+full regex snapshot here dropped the reply and left reconciliation waiting
+for the same IDs on every heartbeat. This is a defect of this fork's
+interest filter. Upstream retains these replies.
+
+Keep the latest outstanding assignment's distinct IDs under the Metadata
+cache lock. Leader lookups count references by name and cannot represent
+an unresolved ID or distinguish two incarnations of one name. Install
+replacement IDs before sweeping. Count the name supplied by a reply with
+a matching ID, even across full snapshot replacement. A late reply for the
+previous incarnation cannot displace the pending binding. An unknown ID
+without a name creates no entry and remains eligible for the next lookup.
+
+The group transfers interest to the handles acquired by incremental
+assignment. A partial assignment keeps the pending set. Acknowledgement,
+an unchanged completed target, replacement, loss, unsubscribe and group
+reset release outstanding interest. Final cache destruction owns any set
+left during termination. Other partial replies still require independent
+interest. Classic uses the existing full snapshot rule. Committed-offset
+reads pass names to OffsetFetch directly and require no new cache owner.
+The property defaults off. No changes to request selection, retry, timeout,
+error reporting or group shutdown policy.
+
+The Metadata cache unit test covers unknown IDs, shared partitions, a
+replacement during lookup, late replies, transfer and the disabled policy.
+Run 0193_assignment_interest against Kafka 4 with TEST_CONSUMER_GROUP_PROTOCOL
+set to classic and consumer. It compares literal, pattern and mixed
+subscriptions with the property off and on, including a later match and
+32 unrelated topics. Keep the Boundless partial_metadata_replies_do_not_grow_a_regex_subscription_cache
+regression. Retire this addition with the interest filter or when upstream
+provides equivalent bounded retention through assignment.

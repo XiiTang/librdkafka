@@ -628,11 +628,19 @@ typedef struct rd_kafka_metadata_cache_interest_s {
 } rd_kafka_metadata_cache_interest_t;
 
 
+/* Heartbeats identify assigned topics before their names are known.
+ * A name alone cannot distinguish a deleted topic from its replacement. */
+static rd_bool_t rd_kafka_metadata_cache_assigned(rd_kafka_t *rk,
+                                                  rd_kafka_Uuid_t id) {
+        const rd_list_t *ids = rk->rk_metadata_cache.rkmc_assignment_ids;
+        return ids && rd_list_find(ids, &id, rd_kafka_Uuid_ptr_cmp);
+}
+
 /**
  * @returns true if the client has an interest in \p topic:
  *          a topic handle, the group subscription (a literal name, or a
  *          regex match listed in the current full reply generation) or an
- *          in-progress leader lookup. Always true without
+ *          in-progress leader lookup or pending assignment ID. Always true without
  *          metadata.cache.interest.
  *
  * @locks_required rd_kafka_*lock()
@@ -640,6 +648,7 @@ typedef struct rd_kafka_metadata_cache_interest_s {
 static rd_bool_t
 rd_kafka_metadata_cache_interested(rd_kafka_t *rk,
                                    const char *topic,
+                                   rd_kafka_Uuid_t id,
                                    int full_generation) {
         const rd_kafka_topic_t *rkt;
         const rd_kafka_metadata_cache_interest_t *interest;
@@ -647,7 +656,8 @@ rd_kafka_metadata_cache_interested(rd_kafka_t *rk,
             rk->rk_metadata_cache.rkmc_interest_subscription;
         int i;
 
-        if (!rk->rk_conf.metadata_cache_interest)
+        if (!rk->rk_conf.metadata_cache_interest ||
+            rd_kafka_metadata_cache_assigned(rk, id))
                 return rd_true;
 
         TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
@@ -692,7 +702,8 @@ void rd_kafka_metadata_cache_interest_release(rd_kafka_t *rk,
                 return;
         rkmce = rd_kafka_metadata_cache_find(rk, topic, 0 /*any*/);
         if (rkmce && !rd_kafka_metadata_cache_interested(
-                         rk, topic, rkmce->rkmce_full_generation)) {
+                         rk, topic, rkmce->rkmce_metadata_internal_topic.topic_id,
+                         rkmce->rkmce_full_generation)) {
                 rd_kafka_metadata_cache_delete(rk, rkmce, 1);
                 rd_kafka_metadata_cache_propagate_changes(rk);
         }
@@ -718,6 +729,7 @@ int rd_kafka_metadata_cache_interest_sweep(rd_kafka_t *rk) {
                            rkmce_link, tmp) {
                 if (!rd_kafka_metadata_cache_interested(
                         rk, rkmce->rkmce_mtopic.topic,
+                        rkmce->rkmce_metadata_internal_topic.topic_id,
                         rkmce->rkmce_full_generation)) {
                         rd_kafka_metadata_cache_delete(rk, rkmce, 1);
                         cnt++;
@@ -753,6 +765,44 @@ int rd_kafka_metadata_cache_full_generation_next(rd_kafka_t *rk) {
         return ++rk->rk_metadata_cache.rkmc_full_generation;
 }
 
+
+/**
+ * Replace the pending assignment as a unit. Install the new IDs before
+ * sweeping, so a retained topic cannot disappear between epochs. The
+ * caller owns the partition list on the main thread. Cache readers only
+ * access the independent, sorted set under rk_lock.
+ */
+void rd_kafka_metadata_cache_interest_assignment_set(
+    rd_kafka_t *rk,
+    const rd_kafka_topic_partition_list_t *assignment) {
+        rd_list_t *ids = NULL, *old;
+        int i;
+
+        if (!rk->rk_conf.metadata_cache_interest || rd_kafka_terminating(rk))
+                return;
+
+        for (i = 0; assignment && i < assignment->cnt; i++) {
+                rd_kafka_Uuid_t id = rd_kafka_topic_partition_get_topic_id(
+                    &assignment->elems[i]);
+                if (RD_KAFKA_UUID_IS_ZERO(id))
+                        continue;
+                if (!ids)
+                        ids = rd_list_new(1, rd_list_Uuid_destroy);
+                if (!rd_list_cnt(ids) ||
+                    rd_kafka_Uuid_ptr_cmp(rd_list_last(ids), &id))
+                        rd_list_add(ids, rd_kafka_Uuid_copy(&id));
+        }
+        if (ids)
+                rd_list_deduplicate(&ids, rd_kafka_Uuid_ptr_cmp);
+
+        rd_kafka_wrlock(rk);
+        old = rk->rk_metadata_cache.rkmc_assignment_ids;
+        rk->rk_metadata_cache.rkmc_assignment_ids = ids;
+        if (old && rd_kafka_metadata_cache_interest_sweep(rk))
+                rd_kafka_metadata_cache_propagate_changes(rk);
+        rd_kafka_wrunlock(rk);
+        RD_IF_FREE(old, rd_list_destroy);
+}
 
 /**
  * @brief Replace the subscription interest and release what the previous
@@ -975,8 +1025,17 @@ int rd_kafka_metadata_cache_topic_update_full(
                                 ? full_generation
                                 : (existing ? existing->rkmce_full_generation
                                             : 0);
+                        /* A late reply for a replaced ID must not drop the
+                         * binding needed by the new assignment. */
+                        if (existing &&
+                            rd_kafka_metadata_cache_assigned(
+                                rk, existing->rkmce_metadata_internal_topic
+                                        .topic_id) &&
+                            !rd_kafka_metadata_cache_assigned(
+                                rk, mdti_copy.topic_id))
+                                break;
                         if (!rd_kafka_metadata_cache_interested(
-                                rk, mdt->topic, generation)) {
+                                rk, mdt->topic, mdti_copy.topic_id, generation)) {
                                 /* No interest: do not cache it. */
                                 if (existing) {
                                         rd_kafka_metadata_cache_delete(
@@ -1121,7 +1180,8 @@ int rd_kafka_metadata_cache_hint(rd_kafka_t *rk,
 
                 /* Under metadata.cache.interest a hint needs a current
                  * interest like any entry; the topic is still queried. */
-                if (!rd_kafka_metadata_cache_interested(rk, topic, 0)) {
+                if (!rd_kafka_metadata_cache_interested(
+                        rk, topic, RD_KAFKA_UUID_ZERO, 0)) {
                         if (dst)
                                 rd_list_add(dst, rd_strdup(topic));
                         continue;
@@ -1234,6 +1294,7 @@ void rd_kafka_metadata_cache_destroy(rd_kafka_t *rk) {
         cnd_destroy(&rk->rk_metadata_cache.rkmc_cnd);
         rd_avl_destroy(&rk->rk_metadata_cache.rkmc_avl);
         rd_avl_destroy(&rk->rk_metadata_cache.rkmc_avl_by_id);
+        RD_IF_FREE(rk->rk_metadata_cache.rkmc_assignment_ids, rd_list_destroy);
         rd_list_destroy(&rk->rk_metadata_cache.rkmc_interest_lookups);
         RD_IF_FREE(rk->rk_metadata_cache.rkmc_interest_subscription,
                    rd_kafka_topic_partition_list_destroy);
@@ -1941,8 +2002,83 @@ static int unittest_metadata_cache_interest_retention(void) {
         RD_UT_PASS();
 }
 
+static void ut_interest_id_reply(rd_kafka_t *rk,
+                                 const char *topic,
+                                 rd_kafka_Uuid_t id) {
+        rd_kafka_metadata_topic_t mdt = {.topic = (char *)topic};
+        rd_kafka_metadata_topic_internal_t mdti = RD_ZERO_INIT;
+        mdti.topic_id = id;
+        rd_kafka_wrlock(rk);
+        rd_kafka_metadata_cache_topic_update_full(
+            rk, &mdt, &mdti, rd_false, rd_false, rd_false, 0);
+        rd_kafka_wrunlock(rk);
+}
+
+static int unittest_assignment_interest(void) {
+        rd_kafka_t *rk = ut_interest_client(rd_true);
+        rd_kafka_Uuid_t a = rd_kafka_Uuid_random();
+        rd_kafka_Uuid_t b = rd_kafka_Uuid_random();
+        rd_kafka_Uuid_t c = rd_kafka_Uuid_random();
+        rd_kafka_topic_partition_list_t *first =
+            rd_kafka_topic_partition_list_new(3);
+        rd_kafka_topic_partition_list_t *next =
+            rd_kafka_topic_partition_list_new(2);
+        rd_kafka_topic_t *handle;
+        rd_bool_t replaced;
+
+        RD_UT_ASSERT(rk, "client");
+        rd_kafka_topic_partition_list_add_with_topic_id(first, a, 0);
+        rd_kafka_topic_partition_list_add_with_topic_id(first, a, 1);
+        rd_kafka_topic_partition_list_add_with_topic_id(first, b, 0);
+        rd_kafka_topic_partition_list_add_with_topic_id(next, b, 0);
+        rd_kafka_topic_partition_list_add_with_topic_id(next, c, 0);
+        rd_kafka_metadata_cache_interest_assignment_set(rk, first);
+        ut_interest_id_reply(rk, NULL, a);
+        RD_UT_ASSERT(!ut_interest_valid_cnt(rk), "unknown ID has no name");
+        ut_interest_id_reply(rk, "a", a);
+        ut_interest_id_reply(rk, "b", b);
+        ut_interest_id_reply(rk, "unrelated", c);
+        RD_UT_ASSERT(ut_interest_valid_cnt(rk) == 2,
+                     "pending IDs alone must retain a and b");
+        rd_kafka_metadata_cache_interest_assignment_set(rk, next);
+        RD_UT_ASSERT(!ut_interest_cached(rk, "a") &&
+                         ut_interest_cached(rk, "b"),
+                     "replace without losing shared topic");
+        /* Same name, new ID. The old response can arrive last. */
+        ut_interest_id_reply(rk, "a", c);
+        ut_interest_id_reply(rk, "a", a);
+        rd_kafka_rdlock(rk);
+        replaced = rd_kafka_metadata_cache_find_by_id(rk, c, 1) &&
+                   !rd_kafka_metadata_cache_find_by_id(rk, a, 1);
+        rd_kafka_rdunlock(rk);
+        RD_UT_ASSERT(replaced, "late old ID displaced replacement");
+        handle = rd_kafka_topic_new(rk, "b", NULL);
+        RD_UT_ASSERT(handle, "topic");
+        rd_kafka_metadata_cache_interest_assignment_set(rk, NULL);
+        RD_UT_ASSERT(ut_interest_cached(rk, "b") &&
+                         !ut_interest_cached(rk, "a"),
+                     "handle takes over and abandoned ID is released");
+        rd_kafka_topic_destroy(handle);
+        ut_interest_id_reply(rk, "a", c);
+        RD_UT_ASSERT(!ut_interest_cached(rk, "a"), "late reply after loss");
+        rd_kafka_destroy(rk);
+
+        rk = ut_interest_client(rd_false);
+        RD_UT_ASSERT(rk, "ordinary client");
+        rd_kafka_metadata_cache_interest_assignment_set(rk, first);
+        ut_interest_id_reply(rk, "unrelated", c);
+        rd_kafka_metadata_cache_interest_assignment_set(rk, NULL);
+        RD_UT_ASSERT(ut_interest_cached(rk, "unrelated"),
+                     "disabled policy changed the upstream cache");
+        rd_kafka_topic_partition_list_destroy(first);
+        rd_kafka_topic_partition_list_destroy(next);
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
 int unittest_metadata_cache(void) {
         int fails = 0;
+        fails += unittest_assignment_interest();
         fails += unittest_metadata_cache_interest_disabled();
         fails += unittest_metadata_cache_interest_retention();
         return fails;

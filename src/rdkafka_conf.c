@@ -514,7 +514,8 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
      _RK(metadata_cache_interest),
      "Cache only the topics the client has an interest in: a topic handle, "
      "the consumer group subscription (literal names, or regex matches "
-     "listed in the latest accepted full Metadata reply) or an in-progress "
+     "listed in the latest accepted full Metadata reply), a pending consumer "
+     "group assignment ID or an in-progress "
      "partition leader lookup. An entry is removed when its last interest "
      "ends.",
      0, 1, 0},
