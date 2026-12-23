@@ -141,6 +141,8 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Ignore queued Fetch resets superseded by a seek (@XiiTang).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

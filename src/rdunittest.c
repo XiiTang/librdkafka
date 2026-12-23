@@ -44,6 +44,8 @@
 #endif
 #include "rdkafka_int.h"
 #include "rdkafka_broker.h"
+#include "rdkafka_offset.h"
+#include "rdkafka_partition.h"
 #include "rdkafka_request.h"
 
 #include "rdsysqueue.h"
@@ -415,6 +417,48 @@ static int unittest_rdclock(void) {
 
 /**@}*/
 
+/* Hold the partition lock while queuing both operations so the main
+ * thread applies the seek before the old Fetch reset. */
+static int unittest_fetch_reset_after_seek(void) {
+        rd_kafka_conf_t *conf = rd_kafka_conf_new();
+        rd_kafka_t *rk;
+        rd_kafka_topic_t *rkt;
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_resp_err_t err;
+        char errstr[256];
+
+        rd_kafka_conf_set(conf, "auto.offset.reset", "error", NULL, 0);
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "%s", errstr);
+        rkt = rd_kafka_topic_new(rk, "reset", NULL);
+        RD_UT_ASSERT(rkt && !rd_kafka_consume_start(rkt, 0, 0),
+                     "Failed to start consumer");
+        RD_UT_ASSERT(!rd_kafka_seek(rkt, 0, 1, 5000), "Initial seek failed");
+        rktp = rd_kafka_toppar_get2(rk, "reset", 0, 0, 0);
+        RD_UT_ASSERT(rktp, "Missing partition");
+
+        rd_kafka_toppar_lock(rktp);
+        rktp->rktp_fetch_version = rktp->rktp_op_version;
+        err = rd_kafka_toppar_op_seek(rktp, RD_KAFKA_FETCH_POS(2, -1),
+                                      RD_KAFKA_NO_REPLYQ);
+        rd_kafka_offset_reset(rktp, 1, RD_KAFKA_FETCH_POS(1, -1),
+                              RD_KAFKA_RESP_ERR_OFFSET_OUT_OF_RANGE,
+                              "old Fetch");
+        rd_kafka_toppar_unlock(rktp);
+        RD_UT_ASSERT(!err, "Failed to queue seek");
+
+        /* A terminal reset sets the fetch state to NONE, so the next
+         * synchronous seek would fail with _STATE. */
+        err = rd_kafka_seek(rkt, 0, 3, 5000);
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_consume_stop(rkt, 0);
+        rd_kafka_topic_destroy(rkt);
+        rd_kafka_destroy(rk);
+        RD_UT_ASSERT(!err, "Stale Fetch reset stopped consumption: %s",
+                     rd_kafka_err2name(err));
+        RD_UT_PASS();
+}
+
 extern int unittest_string(void);
 extern int unittest_cgrp(void);
 extern int unittest_mock_cluster(void);
@@ -489,6 +533,7 @@ int rd_unittest(void) {
             {"admin", unittest_admin},
             {"telemetry", unittest_telemetry},
             {"telemetry_decode", unittest_telemetry_decode},
+            {"fetch_reset_after_seek", unittest_fetch_reset_after_seek},
             {"assignment", unittest_assignment},
             {"fetcher_share_filter_forward",
              unittest_fetcher_share_filter_forward},

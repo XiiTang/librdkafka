@@ -769,6 +769,13 @@ static rd_kafka_op_res_t rd_kafka_offset_reset_op_cb(rd_kafka_t *rk,
                                                      rd_kafka_op_t *rko) {
         rd_kafka_toppar_t *rktp = rko->rko_rktp;
         rd_kafka_toppar_lock(rktp);
+        /* The main thread may have applied a seek since this Fetch. */
+        if (rko->rko_u.offset_reset.fetch_version &&
+            rko->rko_u.offset_reset.fetch_version <
+                rktp->rktp_position_version) {
+                rd_kafka_toppar_unlock(rktp);
+                return RD_KAFKA_OP_RES_HANDLED;
+        }
         rd_kafka_offset_reset(rktp, rko->rko_u.offset_reset.broker_id,
                               rko->rko_u.offset_reset.pos, rko->rko_err, "%s",
                               rko->rko_u.offset_reset.reason);
@@ -813,7 +820,10 @@ void rd_kafka_offset_reset(rd_kafka_toppar_t *rktp,
                 rko->rko_rktp                     = rd_kafka_toppar_keep(rktp);
                 rko->rko_u.offset_reset.broker_id = broker_id;
                 rko->rko_u.offset_reset.pos       = err_pos;
-                rko->rko_u.offset_reset.reason    = rd_strdup(reason);
+                if (err == RD_KAFKA_RESP_ERR_OFFSET_OUT_OF_RANGE)
+                        rko->rko_u.offset_reset.fetch_version =
+                            rktp->rktp_fetch_version;
+                rko->rko_u.offset_reset.reason = rd_strdup(reason);
                 rd_kafka_q_enq(rktp->rktp_ops, rko);
                 return;
         }
