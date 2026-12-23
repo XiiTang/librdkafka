@@ -64,10 +64,17 @@ static void run_case(rd_kafka_t *producer, int interest, int literal, int regex)
                                 break;
                 TEST_ASSERT(i < 4 && (wanted & (1 << i)) &&
                             !(seen & (1 << i)) && msg->partition == 0 &&
-                            msg->offset == 0);
+                            msg->offset == 0,
+                            "topic %s partition %d offset %" PRId64
+                            " seen %d wanted %d",
+                            rd_kafka_topic_name(msg->rkt), msg->partition,
+                            msg->offset, seen, wanted);
                 seen |= 1 << i;
                 rd_kafka_message_destroy(msg);
                 if (seen == wanted && regex && !(wanted & 8)) {
+                        /* Classic revokes and reassigns the first matches.
+                         * Resume them after their already checked records. */
+                        TEST_CALL_ERR__(rd_kafka_commit(consumer, NULL, 0));
                         publish(producer, names[3]);
                         wanted |= 8;
                 }
