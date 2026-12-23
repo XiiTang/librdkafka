@@ -1794,6 +1794,7 @@ static void rd_kafka_toppar_fetch_start(rd_kafka_toppar_t *rktp,
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version);
+        rktp->rktp_position_version = version;
 
         if (rkcg) {
                 rd_kafka_assert(rktp->rktp_rkt->rkt_rk, !rktp->rktp_cgrp);
@@ -1900,6 +1901,7 @@ void rd_kafka_toppar_fetch_stop(rd_kafka_toppar_t *rktp,
                      rd_kafka_fetch_states[rktp->rktp_fetch_state], version);
 
         rd_kafka_toppar_op_version_bump(rktp, version);
+        rktp->rktp_position_version = version;
 
         /* Abort pending offset lookups. */
         if (rktp->rktp_fetch_state == RD_KAFKA_TOPPAR_FETCH_OFFSET_QUERY)
@@ -1958,6 +1960,7 @@ void rd_kafka_toppar_seek(rd_kafka_toppar_t *rktp,
         }
 
         rd_kafka_toppar_op_version_bump(rktp, version);
+        rktp->rktp_position_version = version;
 
         /* Reset app offsets since seek()ing is analogue to a (re)assign(),
          * and we want to avoid using the current app offset on resume()

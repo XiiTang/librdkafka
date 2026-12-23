@@ -293,6 +293,9 @@ struct rd_kafka_toppar_s {                           /* rd_kafka_toppar_t */
          */
         rd_atomic32_t rktp_version; /* Latest op version.
                                      * Authoritative (app thread)*/
+        /* Last applied start, stop or seek. Pause and resume also
+         * advance op_version but do not replace the position. */
+        int32_t rktp_position_version;
         int32_t rktp_op_version;    /* Op version of curr command
                                      * state from.
                                      * (broker thread) */
