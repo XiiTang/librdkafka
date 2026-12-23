@@ -2585,6 +2585,71 @@ static int unittest_msgq_insert_sort(const char *what,
 }
 
 
+/**
+ * @brief Verify the wait before a message's retry after many retries, up to
+ *        the largest message.send.max.retries whose last retry check stays in
+ *        range: rd_kafka_retry_msgq() adds one to a count that can equal the
+ *        maximum, so the maximum must be below INT_MAX.
+ */
+static int unittest_msgq_many_retries(void) {
+        const int max_retries  = INT_MAX - 1;
+        const int retry_ms     = 100;
+        const int retry_max_ms = 1000;
+        const int retries[]    = {25, 26, 32, 33, 65536, INT_MAX - 1};
+        rd_kafka_msgq_t srcq   = RD_KAFKA_MSGQ_INITIALIZER(srcq);
+        rd_kafka_msgq_t destq  = RD_KAFKA_MSGQ_INITIALIZER(destq);
+        rd_kafka_msg_t *rkm;
+        size_t i;
+
+        for (i = 0; i < RD_ARRAYSIZE(retries); i++) {
+                rd_ts_t before, after, wait_us;
+
+                /* Incremented to retries[i] by rd_kafka_retry_msgq() */
+                rkm                         = ut_rd_kafka_msg_new(0);
+                rkm->rkm_u.producer.retries = retries[i] - 1;
+                rd_kafka_msgq_enq(&srcq, rkm);
+
+                before = rd_clock();
+                rd_kafka_retry_msgq(&destq, &srcq, 1, max_retries, 0,
+                                    RD_KAFKA_MSG_STATUS_NOT_PERSISTED,
+                                    rd_kafka_msg_cmp_msgid, rd_true, retry_ms,
+                                    retry_max_ms);
+                after = rd_clock();
+
+                RD_UT_ASSERT(rd_kafka_msgq_len(&destq) == 1 &&
+                                 rkm->rkm_u.producer.retries == retries[i],
+                             "retry %d: message should have been retried",
+                             retries[i]);
+
+                /* The wait starts at a time between before and after. */
+                wait_us = rkm->rkm_u.producer.ts_backoff - before;
+                RD_UT_ASSERT(wait_us >= retry_max_ms * 1000 &&
+                                 wait_us <=
+                                     retry_max_ms * 1000 + (after - before),
+                             "retry %d: wait %" PRId64 "us, expected %dus",
+                             retries[i], wait_us, retry_max_ms * 1000);
+
+                ut_rd_kafka_msgq_purge(&destq);
+        }
+
+        /* A message that has used every retry stays on the source queue. */
+        rkm                         = ut_rd_kafka_msg_new(0);
+        rkm->rkm_u.producer.retries = max_retries;
+        rd_kafka_msgq_enq(&srcq, rkm);
+        rd_kafka_retry_msgq(&destq, &srcq, 1, max_retries, 0,
+                            RD_KAFKA_MSG_STATUS_NOT_PERSISTED,
+                            rd_kafka_msg_cmp_msgid, rd_true, retry_ms,
+                            retry_max_ms);
+        RD_UT_ASSERT(rd_kafka_msgq_len(&destq) == 0 &&
+                         rd_kafka_msgq_len(&srcq) == 1 &&
+                         rkm->rkm_u.producer.retries == max_retries,
+                     "message should have no retries left after %d",
+                     max_retries);
+        ut_rd_kafka_msgq_purge(&srcq);
+
+        RD_UT_PASS();
+}
+
 int unittest_msg(void) {
         int fails              = 0;
         double insert_baseline = 0.0;
@@ -2658,6 +2723,8 @@ int unittest_msg(void) {
                                            {200097, 200099},
                                            {0, 0}},
             (const struct ut_msg_range[]) {{1, 199999}, {0, 0}});
+
+        fails += unittest_msgq_many_retries();
 
         return fails;
 }
