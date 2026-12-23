@@ -1,17 +1,27 @@
 /* Boundless #2823: exercise the real coordinator's topic-ID assignments. */
 #include "test.h"
+#include <time.h>
+
+struct cache_sample {
+        time_t after;
+        int count;
+};
 
 static int stats(rd_kafka_t *rk, char *json, size_t len, void *opaque) {
+        struct cache_sample *sample = opaque;
+        const char *timestamp = strstr(json, "\"time\":");
         const char *field = strstr(json, "\"metadata_cache_cnt\":");
-        TEST_ASSERT(field);
-        *(int *)opaque = atoi(strchr(field, ':') + 1);
+        TEST_ASSERT(timestamp && field);
+        /* Ignore queued samples, including the second of the full reply. */
+        if (strtoll(strchr(timestamp, ':') + 1, NULL, 10) > sample->after)
+                sample->count = atoi(strchr(field, ':') + 1);
         return 0;
 }
 
 static void publish(rd_kafka_t *producer, const char *name) {
         test_create_topic(producer, name, 1, 1);
         test_produce_msgs_simple(producer, name, 0, 1);
-        TEST_ASSERT(!rd_kafka_flush(producer, 30000));
+        TEST_ASSERT(!rd_kafka_flush(producer, tmout_multip(30000)));
 }
 
 /* Start with existing records. Only create the late match after the first
@@ -22,7 +32,8 @@ static void run_case(rd_kafka_t *producer, int interest, int literal, int regex)
         rd_kafka_topic_partition_list_t *topics;
         const rd_kafka_metadata_t *md;
         char names[4][128], pattern[160];
-        int i, seen = 0, cache = -1;
+        int i, seen = 0;
+        struct cache_sample cache = {0, -1};
         int64_t deadline;
         int wanted = (literal ? 1 : 0) | (regex ? 6 : 0);
         const char *prefix = test_mk_topic_name("interest", 1);
@@ -52,7 +63,7 @@ static void run_case(rd_kafka_t *producer, int interest, int literal, int regex)
         TEST_ASSERT(!rd_kafka_subscribe(consumer, topics));
         rd_kafka_topic_partition_list_destroy(topics);
 
-        deadline = test_clock() + 90000000;
+        deadline = test_clock() + (int64_t)tmout_multip(90000) * 1000;
         while (seen != wanted) {
                 rd_kafka_message_t *msg = rd_kafka_consumer_poll(consumer, 1000);
                 TEST_ASSERT(test_clock() < deadline, "seen %d wanted %d", seen, wanted);
@@ -80,17 +91,19 @@ static void run_case(rd_kafka_t *producer, int interest, int literal, int regex)
                 }
         }
         /* Force a full reply containing many unrelated topics. */
-        TEST_ASSERT(!rd_kafka_metadata(consumer, 1, NULL, &md, 30000));
+        TEST_ASSERT(!rd_kafka_metadata(consumer, 1, NULL, &md, tmout_multip(30000)));
         TEST_ASSERT(md->topic_cnt >= 32);
         rd_kafka_metadata_destroy(md);
-        cache = -1;
-        while (cache < 0) {
+        cache.after = time(NULL);
+        cache.count = -1;
+        deadline = test_clock() + (int64_t)tmout_multip(10000) * 1000;
+        while (cache.count < 0) {
                 rd_kafka_message_t *msg = rd_kafka_consumer_poll(consumer, 1000);
-                TEST_ASSERT(test_clock() < deadline, "seen %d wanted %d", seen, wanted);
+                TEST_ASSERT(test_clock() < deadline, "no fresh cache sample");
                 TEST_ASSERT(!msg);
         }
-        TEST_ASSERT(interest ? cache <= literal + regex * 3 : cache >= 32,
-                    "cache count %d", cache);
+        TEST_ASSERT(interest ? cache.count <= literal + regex * 3 : cache.count >= 32,
+                    "cache count %d", cache.count);
         test_consumer_close(consumer);
         rd_kafka_destroy(consumer);
 }
