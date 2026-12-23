@@ -893,3 +893,35 @@ the token, lifetime and tags. Retry and timeout handling is unchanged.
 
 kafka_group_list_rejects_null_id_before_describe verifies that a null ID
 in ListGroups returns the broker's parse error and sends no DescribeGroups.
+
+## Boundless #2797 · retry wait after many retries
+
+[Upstream #5656](https://github.com/confluentinc/librdkafka/pull/5656),
+merged as `74c584019d53aa477f4229a859f8940c14505bf8` after v2.16.0, is not in
+a stable release. v2.16.0 computes a message's retry wait as
+`2^(retries - 1) * retry.backoff.ms` in a 32-bit int. The product overflows
+from the 26th retry with the default 100 ms, or the 14th with 300000 ms, and
+the message is retried too early. The KIP-848 and share consumer heartbeat
+overflows from its 32nd failure in a row.
+
+Boundless src/protocols/kafka sets `message.send.max.retries` in runtime.rs
+and both retry waits in command.rs. A producer needs its waits to hold for
+its whole retry count. The code and tests are upstream's, unchanged. Only its
+changelog entry is left out, because that section lists commits this branch
+does not carry.
+
+Waits that did not overflow are unchanged. Later ones stay at
+`retry.backoff.max.ms`. Request retries keep their waits and only share the new
+helper. Which failures are retried or counted, timeouts and shutdown are
+unchanged.
+
+The largest safe `message.send.max.retries` is 2147483646. A message's count
+can reach the maximum, and rd_kafka_retry_msgq then adds one before comparing.
+At 2147483647, which is also the default, that signed addition overflows.
+Upstream has the same addition and this branch does not change it.
+
+unittest_msgq_many_retries checks waits through retry 2147483646 and refusal
+of the next one. Upstream's unit tests check the helper and the queue, and
+0143 checks 40 produce retries and 40 failed heartbeats against the mock
+cluster. Retire this patch with the first upstream release that contains
+#5656. Keep the bound while the addition remains.
