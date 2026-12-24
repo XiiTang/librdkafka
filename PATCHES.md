@@ -961,3 +961,18 @@ subscriptions with the property off and on, including a later match and
 32 unrelated topics. Keep the Boundless partial_metadata_replies_do_not_grow_a_regex_subscription_cache
 regression. Retire this addition with the interest filter or when upstream
 provides equivalent bounded retention through assignment.
+
+## Consumer rejoin reason (Boundless #2860)
+
+Upstream v2.16.0 and master a6bc54ac9 pass an uninitialized va_list as
+one argument to another variadic function. MSVC runtime checks stopped
+three Windows processes on unassignment, even for literal reasons.
+Boundless src/protocols/kafka/runtime.rs uses the Consumer group protocol
+and handles revocation, unsubscribe and close in the Server process.
+
+Format once in rd_kafka_cgrp_rejoin and pass the bounded string to the
+Consumer helper. Classic formatting and both protocols' group transitions,
+timers, error handling and shutdown are unchanged. The cgrp unit suite's
+unittest_consumer_rejoin_reason checks substitutions and a literal percent
+through the log callback. Retire when upstream ships correct forwarding.
+Recheck upstream at the next pin update.
