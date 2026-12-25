@@ -976,3 +976,37 @@ timers, error handling and shutdown are unchanged. The cgrp unit suite's
 unittest_consumer_rejoin_reason checks substitutions and a literal percent
 through the log callback. Retire when upstream ships correct forwarding.
 Recheck upstream at the next pin update.
+
+## Broker reply fields checked before use
+
+Upstream v2.16.0 behaves as described in the last three entries. Reassess
+them at each pin update. No request, retry, timeout, error or close path
+changes. Boundless src/protocols/kafka/tests/reply_fields.rs sends each reply
+through a mock broker to the decoder.
+
+- **Metadata row without a name (Boundless #3207).** This corrects this
+  fork's own retention of broker replies in rd_kafka_parse_Metadata0. It
+  measured the topic name without checking for null, which a broker returns
+  for an unknown topic ID. Replies are looked up by name, so a row without
+  one now keeps none. src/protocols/kafka/operations.rs reads the retained
+  replies. Retire with the retention.
+  Test a_metadata_row_without_a_name_is_an_invalid_response.
+- **Consumer group member ID (Boundless #3499).** The ConsumerGroupHeartbeat
+  handler passed the counted string as a C string. It now copies the counted
+  length first, as the JoinGroup handler does. The copy is on the heap because
+  a compact string has no 16-bit length bound. The ShareGroupHeartbeat handler
+  has the same call and stays as upstream, because Boundless opens no share
+  consumer. Test a_member_id_ends_at_its_counted_length.
+- **Leader change (Boundless #3515).** rd_kafka_metadata_update_op checked a
+  partition number against the upper bound only. A number below zero is now
+  logged and ignored the same way. The Fetch update also counted CurrentLeader
+  tags that name no leader but wrote no row for them. Its row count is now the
+  number written. Tests a_produce_leader_change_below_partition_zero_is_ignored,
+  a_fetch_leader_change_below_partition_zero_is_ignored and
+  a_fetch_leader_change_without_a_leader_adds_no_row.
+- **Partition lookup (Boundless #3520).**
+  rd_kafka_metadata_cache_topic_partition_get searched a possibly sparse list
+  by partition number and then used the number as the position in the parallel
+  internal list. It now uses the position it found. Boundless reaches it from
+  watermarks, offsets_for_times and delete_records.
+  Test a_sparse_partition_keeps_its_own_leader_epoch.

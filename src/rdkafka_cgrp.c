@@ -3226,7 +3226,10 @@ void rd_kafka_cgrp_handle_ConsumerGroupHeartbeat(rd_kafka_t *rk,
 
         rd_kafka_buf_read_str(rkbuf, &member_id);
         if (!RD_KAFKAP_STR_IS_NULL(&member_id)) {
-                rd_kafka_cgrp_set_member_id(rkcg, member_id.str);
+                /* The reply's string is not nul-terminated. */
+                char *new_member_id = RD_KAFKAP_STR_DUP(&member_id);
+                rd_kafka_cgrp_set_member_id(rkcg, new_member_id);
+                rd_free(new_member_id);
         }
 
         rd_kafka_buf_read_i32(rkbuf, &member_epoch);
