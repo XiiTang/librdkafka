@@ -976,3 +976,47 @@ timers, error handling and shutdown are unchanged. The cgrp unit suite's
 unittest_consumer_rejoin_reason checks substitutions and a literal percent
 through the log callback. Retire when upstream ships correct forwarding.
 Recheck upstream at the next pin update.
+
+## Boundless #2830 · committed offset query after a coordinator error
+
+Upstream v2.16.0 and master 9f2e1607 retry OffsetFetch after
+COORDINATOR_LOAD_IN_PROGRESS and a lost connection, but not after
+NOT_COORDINATOR or COORDINATOR_NOT_AVAILABLE. Since OffsetFetch v2 these
+come with an empty partition list. The partitions then stay on the queried
+list, which blocks every later query, so an assignment that starts at the
+committed offset never delivers a record. The same happens after any
+retriable error when the assignment changed while the request was in flight.
+A local error that is not retriable reads a NULL offset list.
+
+The source changes are upstream's open confluentinc/librdkafka#5589 at
+70c326a1 (issue #5586), with one difference: whether an error is transient is
+decided by `rd_kafka_handle_OffsetFetch_err_action` alone. #5589 names the
+three coordinator errors again in the assignment code, and leaves the
+partitions queried after another retriable reply such as REQUEST_TIMED_OUT.
+
+Behavior on the changed paths:
+
+- NOT_COORDINATOR and COORDINATOR_NOT_AVAILABLE look the coordinator up and
+  retry with `retry.backoff.ms` to `retry.backoff.max.ms`. No error is raised,
+  as for COORDINATOR_LOAD_IN_PROGRESS upstream and as in the Java consumer.
+- A retriable failure that cannot be retried because the assignment changed
+  puts the partitions back on the pending list with offset STORED. Only the
+  last request sent may do this, so a removed partition does not come back
+  and a newer request's partitions are not queried twice.
+- Every other error is raised once and not retried, as upstream.
+- `rd_kafka_committed()` retries the two errors until its timeout, then
+  returns `_TIMED_OUT`. Upstream returned the error at once.
+- Unassign and close do not wait for a retry. Share consumers do not use
+  OffsetFetch in their assignment and are unchanged.
+
+The mock broker answers group errors from v2 with an empty list and refuses
+a request sent to a broker that is not the coordinator. Regression:
+`0199_offsetfetch_not_coord_mock` with the classic and consumer protocols.
+Linux rt-806b7064d43d41c197a54932d2279c5e passed it with both protocols, with
+the 0000, 0105, 0113, 0117, 0138, 0143, 0146 to 0148, 0155 to 0157 and 0161
+mock tests. Its coordinator, assignment, subscribe and committed subtests fail
+on the previous assignment and request code.
+
+Boundless src/protocols/kafka/runtime.rs assigns partitions at their committed
+offset. Retire when upstream releases #5589 or an equal fix, after checking
+REQUEST_TIMED_OUT with a changed assignment.
