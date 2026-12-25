@@ -324,14 +324,17 @@ static void do_test_coord_err_retried(rd_kafka_resp_err_t err, int err_cnt) {
  *        queried partition must go back to the pending list and be queried
  *        again, together with the partition added meanwhile.
  *
- * @param err is a request-level error, or RD_KAFKA_RESP_ERR__TIMED_OUT for a
- *            request whose reply comes after it timed out.
+ * @param err is a request-level error, RD_KAFKA_RESP_ERR__TIMED_OUT for a
+ *            request whose reply comes after it timed out, or
+ *            RD_KAFKA_RESP_ERR_NO_ERROR for a successful reply, which must
+ *            still be used for the partition that waits for it.
  */
 static void do_test_assignment_changed(rd_kafka_resp_err_t err) {
         const char *topic;
         const char *bootstraps;
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
+        size_t req_cnt;
         rd_bool_t timed_out = err == RD_KAFKA_RESP_ERR__TIMED_OUT;
 
         SUB_TEST("%s", rd_kafka_err2name(err));
@@ -370,6 +373,12 @@ static void do_test_assignment_changed(rd_kafka_resp_err_t err) {
         incremental_assign(c, topic, 1, rd_false);
 
         consume_from_committed(c, 2);
+
+        /* One request for each partition, or both after an error: the reply
+         * to the first one is used if it succeeded. */
+        req_cnt = get_requests(mcluster, RD_KAFKAP_OffsetFetch, NULL, NULL, 0);
+        TEST_ASSERT(req_cnt == 2,
+                    "Expected 2 OffsetFetch requests, got %" PRIusz, req_cnt);
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         test_consumer_close(c);
@@ -763,6 +772,301 @@ static void do_test_removed_while_retrying(rd_bool_t do_close) {
 }
 
 
+/**
+ * @brief Expect the next record from \p c at \p offset.
+ */
+static void consume_one(rd_kafka_t *c, int64_t offset) {
+        test_timing_t t_consume;
+
+        TIMING_START(&t_consume, "CONSUME_ONE");
+        while (rd_true) {
+                rd_kafka_message_t *rkm = rd_kafka_consumer_poll(c, 100);
+
+                TEST_ASSERT(rkm || TIMING_DURATION(&t_consume) < 10 * 1000000,
+                            "No record at offset %" PRId64 " in 10s", offset);
+                if (!rkm)
+                        continue;
+                TEST_ASSERT(!rkm->err, "Unexpected consumer error: %s",
+                            rd_kafka_message_errstr(rkm));
+                TEST_ASSERT(rkm->offset == offset,
+                            "Expected offset %" PRId64 ", got %" PRId64, offset,
+                            rkm->offset);
+                rd_kafka_message_destroy(rkm);
+                break;
+        }
+        TIMING_STOP(&t_consume);
+}
+
+
+/**
+ * @brief Commit what \p c consumed and check that the group then has
+ *        \p offset. The commit is skipped, and fails, if the consumer thinks
+ *        that a later offset is already committed.
+ */
+static void
+commit_consumed(rd_kafka_t *c, const char *topic, int64_t offset) {
+        rd_kafka_topic_partition_list_t *parts =
+            rd_kafka_topic_partition_list_new(1);
+
+        TEST_CALL_ERR__(rd_kafka_commit(c, NULL, 0 /*sync*/));
+        rd_kafka_topic_partition_list_add(parts, topic, 0);
+        TEST_CALL_ERR__(rd_kafka_committed(c, parts, tmout_multip(10000)));
+        TEST_ASSERT(parts->elems[0].offset == offset,
+                    "Expected committed offset %" PRId64 ", got %" PRId64,
+                    offset, parts->elems[0].offset);
+        rd_kafka_topic_partition_list_destroy(parts);
+}
+
+
+/**
+ * @brief Consume the records from \p offset to the end, and check the final
+ *        position.
+ */
+static void
+consume_to_end(rd_kafka_t *c, const char *topic, int64_t offset) {
+        rd_kafka_topic_partition_list_t *parts =
+            rd_kafka_topic_partition_list_new(1);
+
+        for (; offset < MSGCNT; offset++)
+                consume_one(c, offset);
+        test_consumer_poll_no_msgs("end", c, 0, 500);
+        rd_kafka_topic_partition_list_add(parts, topic, 0);
+        TEST_CALL_ERR__(rd_kafka_position(c, parts));
+        TEST_ASSERT(parts->elems[0].offset == MSGCNT,
+                    "Expected position %d, got %" PRId64, MSGCNT,
+                    parts->elems[0].offset);
+        rd_kafka_topic_partition_list_destroy(parts);
+}
+
+
+/**
+ * @brief The partition is unassigned and assigned again, after another client
+ *        committed a later offset, while its first OffsetFetch request is in
+ *        flight. The successful reply to the first request, which arrives
+ *        before the second one's, must not decide where the new assignment
+ *        starts.
+ *
+ * @param retried the first request is a retry after NOT_COORDINATOR.
+ */
+static void do_test_reassigned_old_reply_first(rd_bool_t retried) {
+        const int64_t new_offset = COMMITTED_OFFSET + 3;
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+
+        SUB_TEST("%s", retried ? "retried" : "first attempt");
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        test_produce_msgs_easy_v(topic, 0, 0, 0, MSGCNT, 16,
+                                 "bootstrap.servers", bootstraps, NULL);
+        commit_offsets(bootstraps, topic, topic, 1, COMMITTED_OFFSET);
+
+        if (retried)
+                rd_kafka_mock_broker_push_request_error_rtts(
+                    mcluster, 1, RD_KAFKAP_OffsetFetch, 1,
+                    RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 0);
+        /* The broker reads the offset at once and replies later. Replies on
+         * a connection keep their order, so the second one comes after. */
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_OffsetFetch, 1, RD_KAFKA_RESP_ERR_NO_ERROR,
+            3000);
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        c = create_consumer(bootstraps, topic, NULL);
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, retried ? 2 : 1);
+
+        test_consumer_unassign("unassign", c);
+        commit_offsets(bootstraps, topic, topic, 1, new_offset);
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+
+        consume_to_end(c, topic, new_offset);
+        commit_consumed(c, topic, MSGCNT);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief As do_test_reassigned_old_reply_first(), but the first request is
+ *        still waiting to be retried when the second one is answered. The
+ *        late reply must not change the committed offset of the partition,
+ *        which is being consumed.
+ */
+static void do_test_reassigned_new_reply_first(void) {
+        const int64_t new_offset = COMMITTED_OFFSET + 3;
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *c;
+
+        SUB_TEST();
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        test_produce_msgs_easy_v(topic, 0, 0, 0, MSGCNT, 16,
+                                 "bootstrap.servers", bootstraps, NULL);
+        commit_offsets(bootstraps, topic, topic, 1, COMMITTED_OFFSET);
+
+        rd_kafka_mock_push_request_errors(mcluster, RD_KAFKAP_OffsetFetch, 1,
+                                          RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        test_conf_init(&conf, NULL, 30);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        test_conf_set(conf, "enable.auto.commit", "false");
+        test_conf_set(conf, "auto.offset.reset", "error");
+        test_conf_set(conf, "retry.backoff.ms", "4000");
+        test_conf_set(conf, "retry.backoff.max.ms", "4000");
+        c = test_create_consumer(topic, NULL, conf, NULL);
+
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 1);
+
+        test_consumer_unassign("unassign", c);
+        commit_offsets(bootstraps, topic, topic, 1, new_offset);
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+        consume_one(c, new_offset);
+        TEST_ASSERT(get_requests(mcluster, RD_KAFKAP_OffsetFetch, NULL, NULL,
+                                 0) == 2,
+                    "The first request was retried too early for this test");
+
+        /* The retry finds a later offset than the consumer's own. */
+        commit_offsets(bootstraps, topic, topic, 1, MSGCNT);
+        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 3);
+        rd_usleep(500 * 1000, 0);
+
+        commit_consumed(c, topic, new_offset + 1);
+        consume_to_end(c, topic, new_offset + 1);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief The partition is assigned again at an explicit offset while its
+ *        OffsetFetch request is in flight, so no newer request is sent. The
+ *        late reply must not change the partition's committed offset.
+ */
+static void do_test_reassigned_at_offset(void) {
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+
+        SUB_TEST();
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        test_produce_msgs_easy_v(topic, 0, 0, 0, MSGCNT, 16,
+                                 "bootstrap.servers", bootstraps, NULL);
+        commit_offsets(bootstraps, topic, topic, 1, COMMITTED_OFFSET);
+
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_OffsetFetch, 1, RD_KAFKA_RESP_ERR_NO_ERROR,
+            2000);
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        c = create_consumer(bootstraps, topic, NULL);
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 1);
+        test_consumer_unassign("unassign", c);
+        test_consumer_assign_partition("assign", c, topic, 0, 1);
+        consume_one(c, 1);
+        rd_usleep(2500 * 1000, 0);
+
+        commit_consumed(c, topic, 2);
+        consume_to_end(c, topic, 2);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief The request fails in the client, without a reply, with an error that
+ *        isn't retriable, while the assignment is unchanged: no broker
+ *        supports OffsetFetch. The error must be raised once, no request
+ *        sent, and the consumer must close.
+ */
+static void do_test_not_retriable_no_reply(void) {
+        const rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE;
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+        test_timing_t t_poll, t_close;
+        size_t req_cnt;
+        int err_cnt = 0;
+
+        SUB_TEST("%s", rd_kafka_err2name(err));
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        TEST_CALL_ERR__(rd_kafka_mock_set_apiversion(
+            mcluster, RD_KAFKAP_OffsetFetch, -1, -1));
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        c = create_consumer(bootstraps, topic, NULL);
+        test_consumer_assign_partition("assign", c, topic, 0,
+                                       RD_KAFKA_OFFSET_STORED);
+
+        TIMING_START(&t_poll, "POLL");
+        while (TIMING_DURATION(&t_poll) < 3 * 1000000) {
+                rd_kafka_message_t *rkm = rd_kafka_consumer_poll(c, 100);
+                if (!rkm)
+                        continue;
+                TEST_ASSERT(rkm->err == err, "Expected %s, got %s",
+                            rd_kafka_err2name(err),
+                            rd_kafka_err2name(rkm->err));
+                err_cnt++;
+                rd_kafka_message_destroy(rkm);
+        }
+        TIMING_STOP(&t_poll);
+
+        TEST_ASSERT(err_cnt == 1, "Expected the error once, got it %d times",
+                    err_cnt);
+        req_cnt = get_requests(mcluster, RD_KAFKAP_OffsetFetch, NULL, NULL, 0);
+        TEST_ASSERT(req_cnt == 0,
+                    "Expected no OffsetFetch request, got %" PRIusz, req_cnt);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        TIMING_START(&t_close, "CLOSE");
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        TIMING_ASSERT(&t_close, 0, 5000);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_offsetfetch_not_coord_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -773,6 +1077,7 @@ int main_0199_offsetfetch_not_coord_mock(int argc, char **argv) {
         do_test_coord_err_retried(
             RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3);
 
+        do_test_assignment_changed(RD_KAFKA_RESP_ERR_NO_ERROR);
         do_test_assignment_changed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
         do_test_assignment_changed(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
         do_test_assignment_changed(
@@ -780,9 +1085,14 @@ int main_0199_offsetfetch_not_coord_mock(int argc, char **argv) {
         do_test_assignment_changed(RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT);
         do_test_assignment_changed(RD_KAFKA_RESP_ERR__TIMED_OUT);
         do_test_assignment_replaced();
+        do_test_reassigned_old_reply_first(rd_false);
+        do_test_reassigned_old_reply_first(rd_true);
+        do_test_reassigned_new_reply_first();
+        do_test_reassigned_at_offset();
 
         do_test_subscribe();
         do_test_not_retriable();
+        do_test_not_retriable_no_reply();
         do_test_removed_while_retrying(rd_false /*unassign*/);
         do_test_removed_while_retrying(rd_true /*close*/);
 

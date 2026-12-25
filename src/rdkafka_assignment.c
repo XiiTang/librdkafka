@@ -160,10 +160,8 @@ static void rd_kafka_assignment_requeue_queried(rd_kafka_t *rk,
  * @param err is the request-level error, if any. The caller is responsible
  *            for raising this error to the application. It is only used here
  *            to avoid taking actions.
- * @param requery is true if \p err is retriable and the request was the last
- *            OffsetFetch sent, so that the partitions its reply did not list
- *            must be queried again. After a newer request .queried holds that
- *            request's partitions instead.
+ * @param requery is true if \p err is retriable, so that the partitions the
+ *            reply did not list must be queried again.
  *
  * Called from the FetchOffsets response handler below.
  */
@@ -190,6 +188,17 @@ rd_kafka_assignment_apply_offsets(rd_kafka_t *rk,
                                      "(possibly unassigned?)",
                                      rktpar->topic, rktpar->partition);
                         continue;
+                }
+
+                if (!rktpar->err && rktp) {
+                        /* Update toppar's committed offset, only for a
+                         * partition still waiting for it: a partition
+                         * assigned anew at another offset must not be
+                         * given the offset of its former assignment. */
+                        rd_kafka_toppar_lock(rktp);
+                        rktp->rktp_committed_pos =
+                            rd_kafka_topic_partition_get_fetch_pos(rktpar);
+                        rd_kafka_toppar_unlock(rktp);
                 }
 
                 if (err == RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH ||
@@ -318,10 +327,6 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
          * otherwise rely on assignment state machine to retry. */
         rd_bool_t allow_retry =
             req->version == rk->rk_consumer.assignment.version;
-        /* If a newer request was sent, this request's partitions were
-         * removed from .queried, which now holds the newer request's. */
-        rd_bool_t is_last_query =
-            req->query_id == rk->rk_consumer.assignment.last_query_id;
         rd_bool_t retriable;
 
         if (err == RD_KAFKA_RESP_ERR__DESTROY) {
@@ -330,9 +335,24 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
                 return;
         }
 
+        if (req->query_id != rk->rk_consumer.assignment.last_query_id) {
+                /* A newer request was sent, which only happens when none of
+                 * this request's partitions are on .queried any more: they
+                 * were removed from the assignment. The same partition may
+                 * be there again for the newer request, so neither the
+                 * offsets nor the error of this one apply. */
+                rd_kafka_dbg(rk, CGRP, "OFFSETFETCH",
+                             "Ignoring OffsetFetch result (%s) superseded by "
+                             "a newer query",
+                             rd_kafka_err2name(err));
+                rd_free(req);
+                return;
+        }
+
         err = rd_kafka_handle_OffsetFetch(
             rk, rkb, err, reply, request, &offsets,
-            rd_true /* Update toppars */, rd_true /* Add parts */, allow_retry);
+            rd_false /* Toppars are updated by apply_offsets() */,
+            rd_true /* Add parts */, allow_retry);
         if (err == RD_KAFKA_RESP_ERR__IN_PROGRESS) {
                 if (offsets)
                         rd_kafka_topic_partition_list_destroy(offsets);
@@ -366,15 +386,11 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
                     (err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE && request &&
                      request->rkbuf_reqhdr.ApiVersion != -1)) {
                         rd_kafka_dbg(rk, CGRP, "OFFSET",
-                                     "Offset fetch failed with %s: %s",
-                                     rd_kafka_err2name(err),
-                                     is_last_query
-                                         ? "will query committed offsets again"
-                                         : "superseded by a newer query");
-                        if (is_last_query) {
-                                rd_kafka_assignment_requeue_queried(rk, err);
-                                rd_kafka_assignment_serve(rk);
-                        }
+                                     "Offset fetch failed with %s: "
+                                     "will query committed offsets again",
+                                     rd_kafka_err2name(err));
+                        rd_kafka_assignment_requeue_queried(rk, err);
+                        rd_kafka_assignment_serve(rk);
                         return;
                 }
 
@@ -393,14 +409,11 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
 
         if (retriable) {
                 /* Transient: don't raise it to the application,
-                 * apply_offsets() below queries the partitions again, unless
-                 * a newer request superseded this one. */
+                 * apply_offsets() below queries the partitions again. */
                 rd_kafka_dbg(rk, CGRP, "OFFSET",
-                             "Offset fetch failed with %s: %s",
-                             rd_kafka_err2name(err),
-                             is_last_query
-                                 ? "will query committed offsets again"
-                                 : "superseded by a newer query");
+                             "Offset fetch failed with %s: "
+                             "will query committed offsets again",
+                             rd_kafka_err2name(err));
         } else if (err) {
                 switch (err) {
                 case RD_KAFKA_RESP_ERR_STALE_MEMBER_EPOCH:
@@ -430,8 +443,7 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
         }
 
         /* Apply the fetched offsets to the assignment */
-        rd_kafka_assignment_apply_offsets(rk, offsets, err,
-                                          retriable && is_last_query);
+        rd_kafka_assignment_apply_offsets(rk, offsets, err, retriable);
 
         rd_kafka_topic_partition_list_destroy(offsets);
 }
