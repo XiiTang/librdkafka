@@ -989,10 +989,18 @@ retriable error when the assignment changed while the request was in flight.
 A local error that is not retriable reads a NULL offset list.
 
 The source changes are upstream's open confluentinc/librdkafka#5589 at
-70c326a1 (issue #5586), with one difference: whether an error is transient is
-decided by `rd_kafka_handle_OffsetFetch_err_action` alone. #5589 names the
-three coordinator errors again in the assignment code, and leaves the
-partitions queried after another retriable reply such as REQUEST_TIMED_OUT.
+70c326a1 (issue #5586), with two differences:
+
+- `rd_kafka_handle_OffsetFetch_err_action` alone decides whether an error is
+  transient. #5589 names the three coordinator errors again in the assignment
+  code, and leaves the partitions queried after another retriable reply such
+  as REQUEST_TIMED_OUT.
+- A result superseded by a newer request is dropped before it is parsed, and
+  the partition's committed position is written only for a partition still
+  waiting for it. Upstream and #5589 match a reply by topic and partition. A
+  late reply to a former assignment of the same partition then decides where
+  the new one starts, or overwrites its committed position so that a later
+  commit is skipped. Retrying makes such late replies more likely.
 
 Behavior on the changed paths:
 
@@ -1000,10 +1008,15 @@ Behavior on the changed paths:
   retry with `retry.backoff.ms` to `retry.backoff.max.ms`. No error is raised,
   as for COORDINATOR_LOAD_IN_PROGRESS upstream and as in the Java consumer.
 - A retriable failure that cannot be retried because the assignment changed
-  puts the partitions back on the pending list with offset STORED. Only the
-  last request sent may do this, so a removed partition does not come back
-  and a newer request's partitions are not queried twice.
-- Every other error is raised once and not retried, as upstream.
+  puts the partitions back on the pending list with offset STORED. A removed
+  partition is no longer queried and does not come back.
+- A newer request is sent only when no partition waits for the older one. The
+  older one's offsets, error, coordinator lookup and throttle time are
+  dropped, and it is not retried. Upstream raised its error.
+- A reply that is not superseded still counts for each partition that waits
+  for it when the assignment changed meanwhile, as upstream.
+- Every other error is raised once and not retried, as upstream. The
+  partitions wait until they are assigned again.
 - `rd_kafka_committed()` retries the two errors until its timeout, then
   returns `_TIMED_OUT`. Upstream returned the error at once.
 - Unassign and close do not wait for a retry. Share consumers do not use
@@ -1012,14 +1025,10 @@ Behavior on the changed paths:
 The mock broker answers group errors from v2 with an empty list and refuses
 a request sent to a broker that is not the coordinator. Regression:
 `0199_offsetfetch_not_coord_mock` with the classic and consumer protocols.
-Linux rt-806b7064d43d41c197a54932d2279c5e passed it with both protocols, with
-the 0000, 0105, 0113, 0117, 0138, 0143, 0146 to 0148, 0155 to 0157 and 0161
-mock tests. Its coordinator, assignment, subscribe and committed subtests fail
-on the previous assignment and request code.
-
 Boundless src/protocols/kafka/runtime.rs assigns partitions at their committed
 offset. Retire when upstream releases #5589 or an equal fix, after checking
-REQUEST_TIMED_OUT with a changed assignment.
+REQUEST_TIMED_OUT with a changed assignment and a partition assigned again
+while its request is in flight.
 
 ## Broker reply fields checked before use
 
