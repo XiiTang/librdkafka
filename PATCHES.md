@@ -1033,8 +1033,9 @@ while its request is in flight.
 ## Broker reply fields checked before use
 
 Upstream v2.16.0 behaves as described in every entry but the first. Reassess
-them at each pin update. No request, retry, timeout or close path changes. Boundless src/protocols/kafka/tests/reply_fields.rs sends each reply
-through a mock broker to the decoder.
+them at each pin update. No request, retry, timeout or close path changes.
+Boundless src/protocols/kafka/tests/reply_fields.rs sends each reply through a
+mock broker to the decoder.
 
 - **Metadata row without a name (Boundless #3207).** This corrects this
   fork's own retention of broker replies in rd_kafka_parse_Metadata0. It
