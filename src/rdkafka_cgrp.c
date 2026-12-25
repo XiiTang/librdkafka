@@ -2111,11 +2111,23 @@ static void rd_kafka_cgrp_assignor_run(rd_kafka_cgrp_t *rkcg,
                                        rd_kafka_group_member_t *members,
                                        int member_cnt) {
         char errstr[512];
+        int i;
 
         if (err) {
                 rd_snprintf(errstr, sizeof(errstr),
                             "Failed to get cluster metadata: %s",
                             rd_kafka_err2str(err));
+                goto err;
+        }
+
+        /* Topics are matched to members by name. A row without one leaves
+         * the reply incomplete: fail instead of assigning from the rest. */
+        for (i = 0; i < metadata->metadata.topic_cnt; i++) {
+                if (metadata->metadata.topics[i].topic)
+                        continue;
+                err = RD_KAFKA_RESP_ERR__BAD_MSG;
+                rd_snprintf(errstr, sizeof(errstr),
+                            "Cluster metadata has a topic without a name");
                 goto err;
         }
 

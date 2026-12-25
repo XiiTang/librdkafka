@@ -1032,9 +1032,8 @@ while its request is in flight.
 
 ## Broker reply fields checked before use
 
-Upstream v2.16.0 behaves as described in the last three entries. Reassess
-them at each pin update. No request, retry, timeout, error or close path
-changes. Boundless src/protocols/kafka/tests/reply_fields.rs sends each reply
+Upstream v2.16.0 behaves as described in every entry but the first. Reassess
+them at each pin update. No request, retry, timeout or close path changes. Boundless src/protocols/kafka/tests/reply_fields.rs sends each reply
 through a mock broker to the decoder.
 
 - **Metadata row without a name (Boundless #3207).** This corrects this
@@ -1044,6 +1043,17 @@ through a mock broker to the decoder.
   one now keeps none. src/protocols/kafka/operations.rs reads the retained
   replies. Retire with the retention.
   Test a_metadata_row_without_a_name_is_an_invalid_response.
+- **Assignment from a row without a name (Boundless #3207).** An elected
+  classic group leader matches the raw Metadata reply to member subscriptions
+  by name, and neither a literal nor a pattern accepts a missing one.
+  rd_kafka_cgrp_assignor_run now fails such a reply with _BAD_MSG before
+  matching. The failure takes the existing path: it is logged and the member
+  rejoins, which requests Metadata again. Lookups by topic ID, where a missing
+  name is legal, do not come here. Upstream v2.16.0 has no check. The other
+  readers of a raw reply that Boundless reaches test the name or do not read
+  it. rd_kafka_metadata_copy_internal and DescribeTopics read it unchecked,
+  and Boundless calls neither.
+  Test a_leader_does_not_assign_from_a_metadata_row_without_a_name.
 - **Consumer group member ID (Boundless #3499).** The ConsumerGroupHeartbeat
   handler passed the counted string as a C string. It now copies the counted
   length first, as the JoinGroup handler does. The copy is on the heap because
