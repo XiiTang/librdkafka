@@ -231,7 +231,7 @@ focused results do not claim a complete native lane.
 ## Runtime reply bounds
 
 When a runtime connect callback is set, a Metadata reply may carry at most
-4096 topics and partitions together, and a record at most 128 headers. Upstream
+4096 topics and partitions together. Upstream
 bounds each Metadata array alone (`RD_KAFKAP_TOPICS_MAX`, 1,000,000 topics, and
 `RD_KAFKAP_PARTITIONS_MAX`, 100,000 partitions per topic) and allocates from
 those counts. It keeps a record's headers unparsed until they are read and
@@ -242,9 +242,19 @@ beyond these counts inside the Boundless process. Boundless's Kafka guide
 states the Metadata bound.
 
 `rdkafka_metadata.c` counts topics, then adds each topic's partitions before
-allocating them. `rdkafka_msgset_reader.c` reads a record's header count before
-decoding its headers. The header check keeps the parse failure path.
-Without the callback upstream bounds still apply.
+allocating them. Without the callback upstream Metadata bounds still apply.
+
+### Ordered record headers (Boundless #3140)
+
+Remove the runtime 128-header peek. Its failure looked like a partial fetch,
+stalling the partition. Keep the delimited v2 slice until first access, even
+if empty. Upstream v2.16.0 conflates missing and negative counts with zero.
+Check the signed 32-bit fields within that slice, preserve legacy absence,
+and expose the unchanged 100000 guard and offending count through
+`rd_kafka_message_headers_checked`. No extra waits, callbacks or cancellation.
+Boundless Kafka codec tests drive real fetches with valid neighbours, checking
+delivery or terminal refusal at the record. Retire when upstream exposes
+these outcomes without losing the position.
 
 ### Broker discovery and Metadata refusals (Boundless #3139)
 

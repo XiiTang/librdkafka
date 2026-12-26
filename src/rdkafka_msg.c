@@ -1497,13 +1497,35 @@ int32_t rd_kafka_message_broker_id(const rd_kafka_message_t *rkmessage) {
 
 
 
+#define RD_KAFKA_HEADER_COUNT_MAX 100000
+
+/* Header counts and lengths are signed VARINTs (at most 32 encoded
+ * bits). Never let a continuation byte run past this record's slice. */
+static rd_bool_t rd_kafka_header_int(rd_slice_t *slice, int32_t *value) {
+        uint32_t n = 0;
+        int shift;
+        for (shift = 0; shift <= 28; shift += 7) {
+                uint8_t byte;
+                if (!rd_slice_read(slice, &byte, 1) ||
+                    (shift == 28 && byte > 15))
+                        return rd_false;
+                n |= (uint32_t)(byte & 0x7f) << shift;
+                if (!(byte & 0x80)) {
+                        *value = (int32_t)(n >> 1) ^ -(int32_t)(n & 1);
+                        return rd_true;
+                }
+        }
+        return rd_false;
+}
+
 /**
  * @brief Parse serialized message headers and populate
  *        rkm->rkm_headers (which must be NULL).
  */
-static rd_kafka_resp_err_t rd_kafka_msg_headers_parse(rd_kafka_msg_t *rkm) {
+static rd_kafka_resp_err_t rd_kafka_msg_headers_parse(rd_kafka_msg_t *rkm,
+                                                       uint64_t *exceeded) {
         rd_kafka_buf_t *rkbuf;
-        int64_t HeaderCount;
+        int32_t HeaderCount;
         const int log_decode_errors = 0;
         rd_kafka_resp_err_t err     = RD_KAFKA_RESP_ERR__BAD_MSG;
         int i;
@@ -1511,33 +1533,39 @@ static rd_kafka_resp_err_t rd_kafka_msg_headers_parse(rd_kafka_msg_t *rkm) {
 
         rd_dassert(!rkm->rkm_headers);
 
-        if (RD_KAFKAP_BYTES_LEN(&rkm->rkm_u.consumer.binhdrs) == 0)
-                return RD_KAFKA_RESP_ERR__NOENT;
-
         rkbuf = rd_kafka_buf_new_shadow(
             rkm->rkm_u.consumer.binhdrs.data,
             RD_KAFKAP_BYTES_LEN(&rkm->rkm_u.consumer.binhdrs), NULL);
 
-        rd_kafka_buf_read_varint(rkbuf, &HeaderCount);
-
-        if (HeaderCount <= 0) {
+        if (!rd_kafka_header_int(&rkbuf->rkbuf_reader, &HeaderCount) ||
+            HeaderCount < 0)
+                goto malformed;
+        if (HeaderCount > RD_KAFKA_HEADER_COUNT_MAX) {
+                if (exceeded)
+                        *exceeded = (uint64_t)HeaderCount;
+                goto malformed;
+        }
+        if (!HeaderCount) {
+                if (rd_slice_remains(&rkbuf->rkbuf_reader))
+                        goto malformed;
                 rd_kafka_buf_destroy(rkbuf);
                 return RD_KAFKA_RESP_ERR__NOENT;
-        } else if (unlikely(HeaderCount > 100000)) {
-                rd_kafka_buf_destroy(rkbuf);
-                return RD_KAFKA_RESP_ERR__BAD_MSG;
         }
 
         hdrs = rd_kafka_headers_new((size_t)HeaderCount);
 
-        for (i = 0; (int64_t)i < HeaderCount; i++) {
-                int64_t KeyLen, ValueLen;
+        for (i = 0; i < HeaderCount; i++) {
+                int32_t KeyLen, ValueLen;
                 const char *Key, *Value;
 
-                rd_kafka_buf_read_varint(rkbuf, &KeyLen);
+                if (!rd_kafka_header_int(&rkbuf->rkbuf_reader, &KeyLen) ||
+                    KeyLen < 0)
+                        goto malformed;
                 rd_kafka_buf_read_ptr(rkbuf, &Key, (size_t)KeyLen);
 
-                rd_kafka_buf_read_varint(rkbuf, &ValueLen);
+                if (!rd_kafka_header_int(&rkbuf->rkbuf_reader, &ValueLen) ||
+                    ValueLen < -1)
+                        goto malformed;
                 if (unlikely(ValueLen == -1))
                         Value = NULL;
                 else
@@ -1547,6 +1575,8 @@ static rd_kafka_resp_err_t rd_kafka_msg_headers_parse(rd_kafka_msg_t *rkm) {
                                     (ssize_t)ValueLen);
         }
 
+        if (rd_slice_remains(&rkbuf->rkbuf_reader))
+                goto malformed;
         rkm->rkm_headers = hdrs;
 
         rd_kafka_buf_destroy(rkbuf);
@@ -1554,6 +1584,7 @@ static rd_kafka_resp_err_t rd_kafka_msg_headers_parse(rd_kafka_msg_t *rkm) {
 
 err_parse:
         err = rkbuf->rkbuf_err;
+malformed:
         rd_kafka_buf_destroy(rkbuf);
         if (hdrs)
                 rd_kafka_headers_destroy(hdrs);
@@ -1565,9 +1596,21 @@ err_parse:
 rd_kafka_resp_err_t
 rd_kafka_message_headers(const rd_kafka_message_t *rkmessage,
                          rd_kafka_headers_t **hdrsp) {
+        return rd_kafka_message_headers_checked(rkmessage, hdrsp, NULL, NULL);
+}
+
+rd_kafka_resp_err_t
+rd_kafka_message_headers_checked(const rd_kafka_message_t *rkmessage,
+                                 rd_kafka_headers_t **hdrsp,
+                                 uint64_t *maximum,
+                                 uint64_t *exceeded) {
         rd_kafka_msg_t *rkm;
         rd_kafka_resp_err_t err;
 
+        if (maximum)
+                *maximum = RD_KAFKA_HEADER_COUNT_MAX;
+        if (exceeded)
+                *exceeded = 0;
         rkm = rd_kafka_message2msg((rd_kafka_message_t *)rkmessage);
 
         if (rkm->rkm_headers) {
@@ -1584,9 +1627,11 @@ rd_kafka_message_headers(const rd_kafka_message_t *rkmessage,
         /* No previously parsed headers, check if the underlying
          * protocol message had headers and if so, parse them. */
         if (unlikely(!RD_KAFKAP_BYTES_LEN(&rkm->rkm_u.consumer.binhdrs)))
-                return RD_KAFKA_RESP_ERR__NOENT;
+                return rkm->rkm_u.consumer.has_header_field
+                           ? RD_KAFKA_RESP_ERR__BAD_MSG
+                           : RD_KAFKA_RESP_ERR__NOENT;
 
-        err = rd_kafka_msg_headers_parse(rkm);
+        err = rd_kafka_msg_headers_parse(rkm, exceeded);
         if (unlikely(err))
                 return err;
 

@@ -992,12 +992,6 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
         rd_kafka_buf_read_kbytes_varint(rkbuf, &hdr.Key);
         rd_kafka_buf_read_kbytes_varint(rkbuf, &hdr.Value);
 
-        if (msetr->msetr_rkb->rkb_rk->rk_conf.runtime_connect_cb) {
-                rd_slice_t saved_reader=rkbuf->rkbuf_reader; int64_t count;
-                rd_kafka_buf_read_varint(rkbuf, &count);
-                if (count < 0 || count > 128) rd_kafka_buf_parse_fail(rkbuf, "%s", "Runtime record header limit exceeded");
-                rkbuf->rkbuf_reader=saved_reader;
-        }
         /* We parse the Headers later, just store the size (possibly truncated)
          * and pointer to the headers. */
         hdr.Headers.len =
@@ -1018,6 +1012,7 @@ rd_kafka_msgset_reader_msg_v2(rd_kafka_msgset_reader_t *msetr) {
          * be parsed on the first access.
          * This pointer points to the rkbuf payload.
          * Note: can't perform struct copy here due to const fields (MSVC) */
+        rkm->rkm_u.consumer.has_header_field = rd_true;
         rkm->rkm_u.consumer.binhdrs.len  = hdr.Headers.len;
         rkm->rkm_u.consumer.binhdrs.data = hdr.Headers.data;
 

@@ -152,6 +152,7 @@ typedef struct rd_kafka_msg_s {
 #define rkm_msgid      rkm_u.producer.msgid
 
                 struct {
+                        rd_bool_t has_header_field; /**< v2 requires a count */
                         rd_kafkap_bytes_t binhdrs; /**< Unparsed
                                                     *   binary headers in
                                                     *   protocol msg */
