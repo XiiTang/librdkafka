@@ -914,9 +914,9 @@ Boundless src/protocols/kafka/operations.rs uses an empty BROKER name
 for cluster defaults in alter_configs. Upstream rejects empty names.
 Only an actual zero-length BROKER reply may match the new default.
 A null BROKER name or a nonempty one starting with NUL takes the
-unexpected-resource parse error before C string conversion. Named
-resources keep upstream matching, including the truncation tracked in
-[Boundless #2453](https://github.com/XiiTang/Boundless/issues/2453).
+unexpected-resource parse error before C string conversion. For named
+resources see the counted-name repair for Boundless #2453. A reply
+with an embedded NUL cannot match by prefix.
 Retry and timeout handling is unchanged.
 
 admin_default_requires_an_empty_reply_name checks both invalid names
