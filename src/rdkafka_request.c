@@ -2793,6 +2793,7 @@ err:
             RD_KAFKA_ERR_ACTION_SPECIAL, RD_KAFKA_RESP_ERR_REBOOTSTRAP_REQUIRED,
 
             RD_KAFKA_ERR_ACTION_RETRY, RD_KAFKA_RESP_ERR__PARTIAL,
+            RD_KAFKA_ERR_ACTION_PERMANENT, RD_KAFKA_RESP_ERR__METADATA_LIMIT,
 
             RD_KAFKA_ERR_ACTION_END);
 
@@ -2822,6 +2823,11 @@ err:
                            (int)(request->rkbuf_ts_sent / 1000),
                            rd_kafka_actions2str(actions));
         }
+
+        /* Refreshes and group callbacks have no application waiter. */
+        if (err == RD_KAFKA_RESP_ERR__METADATA_LIMIT &&
+            (!rko || rko->rko_op_cb))
+                rd_kafka_op_err(rk, err, "%s", rd_kafka_err2str(err));
 
         /* Respond back to caller on non-retriable errors */
         if (rko && rko->rko_replyq.q) {

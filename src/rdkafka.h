@@ -419,6 +419,8 @@ typedef enum {
         RD_KAFKA_RESP_ERR__BROKER_POPULATION = -136,
         /** partition.population.max reached */
         RD_KAFKA_RESP_ERR__PARTITION_POPULATION = -135,
+        /** Runtime Metadata reply exceeds the combined topic/partition limit */
+        RD_KAFKA_RESP_ERR__METADATA_LIMIT = -134,
 
         /** End internal error codes */
         RD_KAFKA_RESP_ERR__END = -100,
@@ -11942,6 +11944,10 @@ rd_kafka_ConfigResource_broker_reply(const rd_kafka_ConfigResource_t *resource);
 RD_EXPORT rd_kafka_resp_err_t rd_kafka_metadata_with_error(
     rd_kafka_t *, int, rd_kafka_topic_t *, const rd_kafka_metadata_t **, int,
     rd_kafka_error_t **);
+/* Same ownership as metadata_with_error. Request only brokers (Metadata
+ * v0 cannot distinguish this from a request for all topics). */
+RD_EXPORT rd_kafka_resp_err_t rd_kafka_broker_metadata_with_error(
+    rd_kafka_t *, const rd_kafka_metadata_t **, int, rd_kafka_error_t **);
 RD_EXPORT const rd_kafka_broker_reply_t *rd_kafka_metadata_broker_reply(
     const rd_kafka_metadata_t *, const char *, int32_t);
 

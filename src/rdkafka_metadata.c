@@ -83,8 +83,9 @@ void rd_kafka_metadata_partition_clear(
 }
 
 
-rd_kafka_resp_err_t
+static rd_kafka_resp_err_t
 rd_kafka_metadata0(rd_kafka_t *rk,
+                  rd_bool_t brokers_only,
                   int all_topics,
                   rd_kafka_topic_t *only_rkt,
                   const struct rd_kafka_metadata **metadatap,
@@ -113,7 +114,7 @@ rd_kafka_metadata0(rd_kafka_t *rk,
                 rkq = rd_kafka_q_new(rk);
 
                 rd_list_init(&topics, 0, rd_free);
-                if (!all_topics) {
+                if (!brokers_only && !all_topics) {
                         if (only_rkt)
                                 rd_list_add(
                                     &topics,
@@ -136,8 +137,9 @@ rd_kafka_metadata0(rd_kafka_t *rk,
                     1; /* Force metadata request regardless
                         * of outstanding metadata requests. */
                 rd_kafka_MetadataRequest(
-                    rkb, &topics, NULL, "application requested",
-                    allow_auto_create_topics,
+                    rkb, brokers_only ? NULL : &topics, NULL,
+                    "application requested",
+                    brokers_only ? rd_false : allow_auto_create_topics,
                     /* cgrp_update:
                      * Only update consumer group state
                      * on response if this lists all
@@ -719,7 +721,10 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
         /* Read TopicMetadata */
         rd_kafka_buf_read_arraycnt(rkbuf, &md->topic_cnt, RD_KAFKAP_TOPICS_MAX);
         runtime_items = md->topic_cnt;
-        if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) rd_kafka_buf_parse_fail(rkbuf, "%s", "Runtime metadata item limit exceeded");
+        if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) {
+                err = RD_KAFKA_RESP_ERR__METADATA_LIMIT;
+                goto err;
+        }
         rd_rkb_dbg(rkb, METADATA, "METADATA", "%i brokers, %i topics",
                    md->broker_cnt, md->topic_cnt);
 
@@ -753,7 +758,10 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
                 rd_kafka_buf_read_arraycnt(rkbuf, &md->topics[i].partition_cnt,
                                            RD_KAFKAP_PARTITIONS_MAX);
                 runtime_items += md->topics[i].partition_cnt;
-                if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) rd_kafka_buf_parse_fail(rkbuf, "%s", "Runtime metadata item limit exceeded");
+                if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) {
+                        err = RD_KAFKA_RESP_ERR__METADATA_LIMIT;
+                        goto err;
+                }
 
                 if (!(md->topics[i].partitions = rd_tmpabuf_alloc(
                           &tbuf, md->topics[i].partition_cnt *
@@ -2427,21 +2435,38 @@ rd_kafka_metadata_update_op(rd_kafka_t *rk, rd_kafka_metadata_internal_t *mdi) {
         return RD_KAFKA_OP_RES_HANDLED;
 }
 
-rd_kafka_resp_err_t rd_kafka_metadata_with_error(
-    rd_kafka_t *rk, int all_topics, rd_kafka_topic_t *only_rkt,
-    const rd_kafka_metadata_t **metadatap, int timeout_ms,
-    rd_kafka_error_t **errorp) {
+static rd_kafka_resp_err_t rd_kafka_metadata_with_error0(
+    rd_kafka_t *rk, rd_bool_t brokers_only, int all_topics,
+    rd_kafka_topic_t *only_rkt, const rd_kafka_metadata_t **metadatap,
+    int timeout_ms, rd_kafka_error_t **errorp) {
         rd_kafka_resp_err_t err;
         *errorp = NULL;
-        err = rd_kafka_metadata0(rk, all_topics, only_rkt, metadatap, timeout_ms, errorp);
+        err = rd_kafka_metadata0(rk, brokers_only, all_topics, only_rkt,
+                                 metadatap, timeout_ms, errorp);
         if (err && !*errorp)
                 *errorp = rd_kafka_error_new(err, NULL);
         return err;
 }
+
+rd_kafka_resp_err_t rd_kafka_broker_metadata_with_error(
+    rd_kafka_t *rk, const rd_kafka_metadata_t **metadatap, int timeout_ms,
+    rd_kafka_error_t **errorp) {
+        return rd_kafka_metadata_with_error0(rk, rd_true, 0, NULL, metadatap,
+                                             timeout_ms, errorp);
+}
+
+rd_kafka_resp_err_t rd_kafka_metadata_with_error(
+    rd_kafka_t *rk, int all_topics, rd_kafka_topic_t *only_rkt,
+    const rd_kafka_metadata_t **metadatap, int timeout_ms,
+    rd_kafka_error_t **errorp) {
+        return rd_kafka_metadata_with_error0(rk, rd_false, all_topics, only_rkt,
+                                             metadatap, timeout_ms, errorp);
+}
 rd_kafka_resp_err_t rd_kafka_metadata(
     rd_kafka_t *rk, int all_topics, rd_kafka_topic_t *only_rkt,
     const rd_kafka_metadata_t **metadatap, int timeout_ms) {
-        return rd_kafka_metadata0(rk, all_topics, only_rkt, metadatap, timeout_ms, NULL);
+        return rd_kafka_metadata0(rk, rd_false, all_topics, only_rkt, metadatap,
+                                  timeout_ms, NULL);
 }
 const rd_kafka_broker_reply_t *rd_kafka_metadata_broker_reply(
     const rd_kafka_metadata_t *metadata, const char *topic, int32_t partition) {

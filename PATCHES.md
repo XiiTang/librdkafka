@@ -243,10 +243,31 @@ states the Metadata bound.
 
 `rdkafka_metadata.c` counts topics, then adds each topic's partitions before
 allocating them. `rdkafka_msgset_reader.c` reads a record's header count before
-decoding its headers. Exceeding either fails the reply through upstream's
-existing `rd_kafka_buf_parse_fail` path, as a malformed reply fails, so the
-reply is not applied. Without the callback, upstream behaviour is unchanged.
-No regression test drives either bound.
+decoding its headers. The header check keeps the parse failure path.
+Without the callback upstream bounds still apply.
+
+### Broker discovery and Metadata refusals (Boundless #3139)
+
+Upstream v2.16.0 can request just brokers internally. Its public metadata
+call passes a topic list even when no local topics are known. An empty list
+requests every topic, so the runtime bound prevented even opening a client
+to use one small topic. Boundless Kafka open_metadata uses
+`rd_kafka_broker_metadata_with_error` through rust-rdkafka to pass null
+lists without auto-creation or group updates. Metadata v0 has no brokers-only
+encoding. The same broker wait, timeout, decommission retry, reply ownership
+and close handling apply. The native brokers-only request follows the
+existing refresh rules for outstanding requests and retry on transport loss.
+
+Both runtime count checks return permanent `_METADATA_LIMIT` through the
+same cleanup as a bad reply. No partial result is applied. The requester
+gets the failure directly. Background refreshes and group callbacks also
+report the limit to the client error queue because their internal completion
+does not answer the application. Group refresh scheduling is unchanged.
+Reassess the extra API when upstream exposes broker discovery with the
+same reply and error ownership. Boundless tests
+`broker_discovery_keeps_small_topics_usable` and
+`regex_refresh_reports_the_metadata_limit` exercise these paths with the
+native mock broker. The header limit is independent.
 
 ## W5-D6: preserve the reply selected by the existing error owner
 
