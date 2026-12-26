@@ -2076,8 +2076,61 @@ static int unittest_assignment_interest(void) {
         RD_UT_PASS();
 }
 
+static int unittest_sparse_leader_update(void) {
+        rd_kafka_t *rk = ut_interest_client(rd_false);
+        rd_kafka_metadata_partition_t rows[] = {
+            {.id = 1, .leader = 1}, {.id = 2, .leader = 2},
+            {.id = 99, .leader = 3}};
+        rd_kafka_metadata_partition_internal_t epochs[] = {
+            {.id = 1, .leader_epoch = 7}, {.id = 2, .leader_epoch = 8},
+            {.id = 99, .leader_epoch = 9}};
+        rd_kafka_metadata_topic_t topic = {
+            .topic = "sparse", .partition_cnt = 3, .partitions = rows};
+        rd_kafka_metadata_topic_internal_t internal = {.partitions = epochs};
+        rd_kafka_metadata_broker_t broker = {
+            .id = 4, .host = "127.0.0.1", .port = 1};
+        rd_kafka_metadata_internal_t update = RD_ZERO_INIT;
+        struct rd_kafka_metadata_cache_entry *entry;
+        rd_bool_t correct;
+
+        RD_UT_BEGIN();
+        RD_UT_ASSERT(rk, "client");
+        rd_kafka_wrlock(rk);
+        rd_kafka_metadata_cache_topic_update(rk, &topic, &internal, rd_false,
+                                             rd_false, rd_false);
+        rd_kafka_wrunlock(rk);
+
+        /* Change 1 and 99, plus a missing id whose index is in bounds. */
+        rows[0].leader = rows[1].leader = rows[2].leader = 4;
+        rows[1].id = epochs[1].id = 0;
+        epochs[0].leader_epoch = 10;
+        epochs[1].leader_epoch = 11;
+        epochs[2].leader_epoch = 12;
+        update.metadata.broker_cnt = 1;
+        update.metadata.brokers    = &broker;
+        update.metadata.topic_cnt  = 1;
+        update.metadata.topics     = &topic;
+        update.topics              = &internal;
+        rd_kafka_metadata_update_op(rk, &update);
+
+        rd_kafka_rdlock(rk);
+        entry = rd_kafka_metadata_cache_find(rk, topic.topic, 1);
+        correct = entry &&
+            entry->rkmce_mtopic.partitions[0].leader == 4 &&
+            entry->rkmce_mtopic.partitions[1].leader == 2 &&
+            entry->rkmce_mtopic.partitions[2].leader == 4 &&
+            entry->rkmce_metadata_internal_topic.partitions[0].leader_epoch == 10 &&
+            entry->rkmce_metadata_internal_topic.partitions[1].leader_epoch == 8 &&
+            entry->rkmce_metadata_internal_topic.partitions[2].leader_epoch == 12;
+        rd_kafka_rdunlock(rk);
+        rd_kafka_destroy(rk);
+        RD_UT_ASSERT(correct, "leader changes must use the partition id");
+        RD_UT_PASS();
+}
+
 int unittest_metadata_cache(void) {
         int fails = 0;
+        fails += unittest_sparse_leader_update();
         fails += unittest_assignment_interest();
         fails += unittest_metadata_cache_interest_disabled();
         fails += unittest_metadata_cache_interest_retention();

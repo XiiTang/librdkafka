@@ -1209,3 +1209,14 @@ unexpected key once for the batch, independently of any broker refusal.
 The Boundless relay checks identity, status and the next send. Reassess
 each release and drop the local check once upstream validates the target
 and preserves uncertainty. The upstream report awaits owner submission.
+
+### Sparse leader changes (Boundless #3695)
+
+2.16 and upstream 9f2e1607 use a partition id as a cache index when applying
+Produce or Fetch leader tags. A partial list can then redirect another
+partition. Use the same binary search as the read path and use the located
+row for both the epoch comparison and the two writes. Keep rejection of
+negative or absent IDs and stale epochs, and normal cache propagation.
+Native 0000 unittest_sparse_leader_update checks a hole, an in-range id
+at another slot and a large id. No retry or lifetime changes. Reassess at
+each release and drop when upstream matches by id. Report with the owner.

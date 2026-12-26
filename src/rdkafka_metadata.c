@@ -2349,13 +2349,21 @@ rd_kafka_metadata_update_op(rd_kafka_t *rk, rd_kafka_metadata_internal_t *mdi) {
                         rd_kafka_broker_t *rkb;
                         rd_kafka_metadata_partition_t *mdp =
                             &md->topics[i].partitions[j];
-                        ;
                         rd_kafka_metadata_partition_internal_t *mdpi =
                             &mdi->topics[i].partitions[j];
                         int32_t part = mdp->id, current_leader_epoch;
+                        rd_kafka_metadata_topic_t *cached = &rkmce->rkmce_mtopic;
+                        rd_kafka_metadata_partition_t *row = NULL;
+                        rd_kafka_metadata_partition_internal_t *internal;
 
-                        if (part < 0 ||
-                            part >= rkmce->rkmce_mtopic.partition_cnt) {
+                        /* Both cached arrays are sorted by id, but the
+                         * id need not be the row index. */
+                        if (part >= 0 && cached->partition_cnt > 0)
+                                row = bsearch(mdp, cached->partitions,
+                                              cached->partition_cnt,
+                                              sizeof(*row),
+                                              rd_kafka_metadata_partition_id_cmp);
+                        if (!row) {
                                 rd_kafka_log(rk, LOG_WARNING, "METADATAUPDATE",
                                              "Partition %s(%s)[%" PRId32
                                              "]: not found "
@@ -2379,10 +2387,9 @@ rd_kafka_metadata_update_op(rd_kafka_t *rk, rd_kafka_metadata_internal_t *mdi) {
                                 continue;
                         }
 
-                        current_leader_epoch =
-                            rkmce->rkmce_metadata_internal_topic
-                                .partitions[part]
-                                .leader_epoch;
+                        internal = &rkmce->rkmce_metadata_internal_topic
+                                        .partitions[row - cached->partitions];
+                        current_leader_epoch = internal->leader_epoch;
 
                         if (mdpi->leader_epoch != -1 &&
                             current_leader_epoch > mdpi->leader_epoch) {
@@ -2403,10 +2410,8 @@ rd_kafka_metadata_update_op(rd_kafka_t *rk, rd_kafka_metadata_internal_t *mdi) {
                         /* Need to acquire the write lock to avoid dirty reads
                          * from other threads acquiring read locks. */
                         rd_kafka_wrlock(rk);
-                        rkmce->rkmce_metadata_internal_topic.partitions[part]
-                            .leader_epoch = mdpi->leader_epoch;
-                        rkmce->rkmce_mtopic.partitions[part].leader =
-                            mdp->leader;
+                        internal->leader_epoch = mdpi->leader_epoch;
+                        row->leader            = mdp->leader;
                         rd_kafka_wrunlock(rk);
                         rd_kafka_broker_destroy(rkb);
 
