@@ -1194,3 +1194,18 @@ to property defaults, deadlines, retries or shutdown. The Boundless
 classic leader test and current Kafka peers construct actual configurations.
 On each upgrade keep enough words for the combined layout, dropping the
 size adjustment when upstream provides enough room.
+
+### Produce reply identity (Boundless #3695)
+
+In 2.16 and upstream 9f2e1607 a one-row response can confirm a different
+topic or partition from the one sent. Boundless must not tell a Program
+that the assigned record was stored there. Check the complete counted key
+before consuming status, record errors, offset, timestamp or leader tags.
+A mismatch is a permanent bad message with possibly-persisted status.
+Keep the original idempotent epoch recovery and transactional abort handling
+for permanent errors. No replay of the uncertain write. Other retry,
+timeout and cancellation paths are unchanged. The delivery event owns the
+unexpected key once for the batch, independently of any broker refusal.
+The Boundless relay checks identity, status and the next send. Reassess
+each release and drop the local check once upstream validates the target
+and preserves uncertainty. The upstream report awaits owner submission.

@@ -79,6 +79,8 @@ typedef struct rd_kafka_Produce_result_record_error {
  */
 typedef struct rd_kafka_Produce_result {
         rd_kafka_broker_reply_t *reply;
+        rd_kafkap_str_t *unexpected_topic; /**< Wrong Produce reply key */
+        int32_t unexpected_partition;
         int64_t offset;    /**< Assigned offset of first message */
         int64_t timestamp; /**< (Possibly assigned) offset of first message */
         char *errstr;      /**< Common error message */

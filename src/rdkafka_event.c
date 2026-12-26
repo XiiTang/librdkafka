@@ -197,6 +197,20 @@ const char *rd_kafka_event_config_string(rd_kafka_event_t *rkev) {
         }
 }
 
+int rd_kafka_event_unexpected_produce_target(const rd_kafka_event_t *event,
+                                             const char **topic,
+                                             int32_t *len,
+                                             int32_t *partition) {
+        const rd_kafka_Produce_result_t *result;
+        if (event->rko_type != RD_KAFKA_OP_DR ||
+            !(result = event->rko_u.dr.presult) || !result->unexpected_topic)
+                return 0;
+        *topic     = result->unexpected_topic->str;
+        *len       = result->unexpected_topic->len;
+        *partition = result->unexpected_partition;
+        return 1;
+}
+
 rd_kafka_resp_err_t rd_kafka_event_error(rd_kafka_event_t *rkev) {
         return rkev->rko_err;
 }

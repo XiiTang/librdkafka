@@ -4043,10 +4043,6 @@ rd_kafka_handle_Produce_parse(rd_kafka_broker_t *rkb,
         if (TopicArrayCnt != 1)
                 goto err;
 
-        /* Since we only produce to one single topic+partition in each
-         * request we assume that the reply only contains one topic+partition
-         * and that it is the same that we requested.
-         * If not the broker is buggy. */
         rd_kafka_buf_read_str(rkbuf, &TopicName);
         rd_kafka_buf_read_arraycnt(rkbuf, &PartitionArrayCnt,
                                    RD_KAFKAP_PARTITIONS_MAX);
@@ -4055,6 +4051,15 @@ rd_kafka_handle_Produce_parse(rd_kafka_broker_t *rkb,
                 goto err;
 
         rd_kafka_buf_read_i32(rkbuf, &hdr.Partition);
+        /* A Produce request contains exactly one target. Do not read
+         * status, offsets or leader changes for a different one. */
+        if (RD_KAFKAP_STR_IS_NULL(&TopicName) ||
+            rd_kafkap_str_cmp(&TopicName, rktp->rktp_rkt->rkt_topic) ||
+            hdr.Partition != rktp->rktp_partition) {
+                result->unexpected_topic     = rd_kafkap_str_copy(&TopicName);
+                result->unexpected_partition = hdr.Partition;
+                goto err;
+        }
         rd_kafka_buf_read_i16(rkbuf, &hdr.ErrorCode);
         rd_kafka_buf_read_i64(rkbuf, &hdr.Offset);
 
@@ -4557,6 +4562,7 @@ rd_kafka_handle_idempotent_Produce_error(rd_kafka_broker_t *rkb,
 static int rd_kafka_handle_Produce_error(rd_kafka_broker_t *rkb,
                                          const rd_kafka_buf_t *request,
                                          rd_kafka_msgbatch_t *batch,
+                                         const rd_kafka_Produce_result_t *result,
                                          struct rd_kafka_Produce_err *perr) {
         rd_kafka_t *rk          = rkb->rkb_rk;
         rd_kafka_toppar_t *rktp = batch->rktp;
@@ -4646,6 +4652,12 @@ static int rd_kafka_handle_Produce_error(rd_kafka_broker_t *rkb,
             RD_KAFKA_ERR_ACTION_RETRY, RD_KAFKA_RESP_ERR__RETRY,
 
             RD_KAFKA_ERR_ACTION_END);
+
+        /* No valid acknowledgement. Keep permanent-error handling
+         * (including PID recovery), without risking a duplicate retry. */
+        if (result->unexpected_topic)
+                perr->actions = RD_KAFKA_ERR_ACTION_PERMANENT |
+                                RD_KAFKA_ERR_ACTION_MSG_POSSIBLY_PERSISTED;
 
         rd_rkb_dbg(rkb, MSG, "MSGSET",
                    "%s [%" PRId32
@@ -5089,7 +5101,8 @@ static void rd_kafka_msgbatch_handle_Produce_result(
                     .last_seq        = (batch->first_seq +
                                  rd_kafka_msgq_len(&batch->msgq) - 1)};
 
-                rd_kafka_handle_Produce_error(rkb, request, batch, &perr);
+                rd_kafka_handle_Produce_error(rkb, request, batch, presult,
+                                              &perr);
 
                 /* Update next expected acked and/or err sequence. */
                 if (perr.update_next_ack || perr.update_next_err) {
@@ -7412,9 +7425,6 @@ static int unittest_handle_GetTelemetrySubscriptions(void) {
 }
 
 /**
- * @brief Request/response unit tests
- */
-/**
  * @brief Reject Produce record error counts above the request's batch size.
  */
 static int unittest_handle_Produce_record_errors(void) {
@@ -7428,6 +7438,8 @@ static int unittest_handle_Produce_record_errors(void) {
                             rd_kafka_new(RD_KAFKA_PRODUCER, NULL, NULL, 0);
                         rd_kafka_broker_t *rkb =
                             rd_kafka_broker_add_logical(rk, "unittest");
+                        rd_kafka_toppar_t *rktp = rd_kafka_toppar_get2(
+                            rk, "topic", 0, rd_false, rd_true);
                         rd_kafka_buf_t *reply   = rd_kafka_buf_new(0, 0);
                         rd_kafka_buf_t *request = rd_kafka_buf_new(0, 0);
                         rd_kafka_Produce_result_t *result =
@@ -7468,9 +7480,10 @@ static int unittest_handle_Produce_record_errors(void) {
                         rd_slice_init_full(&reply->rkbuf_reader,
                                            &reply->rkbuf_buf);
 
-                        err = rd_kafka_handle_Produce_parse(rkb, NULL, reply,
+                        err = rd_kafka_handle_Produce_parse(rkb, rktp, reply,
                                                             request, result);
                         rd_kafka_Produce_result_destroy(result);
+                        rd_kafka_toppar_destroy(rktp);
                         ut_rd_kafka_msgq_purge(&request->rkbuf_batch.msgq);
                         rd_kafka_buf_destroy(request);
                         rd_kafka_buf_destroy(reply);

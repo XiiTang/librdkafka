@@ -11955,6 +11955,12 @@ rd_kafka_event_broker_reply(const rd_kafka_event_t *event);
 /** Same measurement as rd_kafka_error_metadata_items for queued errors. */
 RD_EXPORT uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
                                                 uint64_t *maximum);
+/* Borrow the unmatched wire key from a delivery event, if any.
+ * A negative length denotes a null topic. */
+RD_EXPORT int rd_kafka_event_unexpected_produce_target(
+    const rd_kafka_event_t *event, const char **topic, int32_t *len,
+    int32_t *partition);
+
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_message_broker_reply(const rd_kafka_message_t *message);
 RD_EXPORT const rd_kafka_broker_reply_t *

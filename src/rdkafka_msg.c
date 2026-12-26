@@ -2048,6 +2048,7 @@ rd_kafka_Produce_result_t *rd_kafka_Produce_result_new(int64_t offset,
 }
 
 void rd_kafka_Produce_result_destroy(rd_kafka_Produce_result_t *result) {
+        rd_free(result->unexpected_topic);
         rd_free(result->reply);
         if (result->record_errors) {
                 int32_t i;
@@ -2064,6 +2065,8 @@ rd_kafka_Produce_result_t *
 rd_kafka_Produce_result_copy(const rd_kafka_Produce_result_t *result) {
         rd_kafka_Produce_result_t *ret = rd_calloc(1, sizeof(*ret));
         *ret                           = *result;
+        if (result->unexpected_topic)
+                ret->unexpected_topic = rd_kafkap_str_copy(result->unexpected_topic);
         ret->reply = rd_kafka_broker_reply_copy(result->reply);
         if (result->errstr)
                 ret->errstr = rd_strdup(result->errstr);
