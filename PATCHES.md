@@ -136,7 +136,7 @@ is returned as a retriable error:
 - AddOffsetsToTxn keeps the existing retriable result. An attempt the
   coordinator may have appended (NOT_COORDINATOR, COORDINATOR_NOT_AVAILABLE,
   REQUEST_TIMED_OUT, COORDINATOR_LOAD_IN_PROGRESS, UNKNOWN_TOPIC_OR_PART)
-  keeps its participation in `txn_req_cnt`, as `_TRANSPORT`/`_TIMED_OUT`
+  sets `txn_started`, as `_TRANSPORT`/`_TIMED_OUT`
   already did, so abort_transaction() of an offsets-only transaction still
   sends EndTxn instead of completing locally while the broker transaction
   stays ONGOING. The cost upstream already accepts after transport loss:
@@ -1141,3 +1141,18 @@ LeaveGroup at termination when nothing is being revoked, or after pending
 unassignment and revoke-time commit. Keep the existing close timeout,
 cancellation and retry paths. Native 0197 exercises idle and assigned members
 and commit ordering. Drop this patch with the first fixed release.
+
+### Resolve transaction participation before abort (Boundless #3322)
+
+Backport confluentinc/librdkafka #5678, afa82de2a7dce632b2888c55224fb662b2fecb31.
+2.16 counts requests, so even a definite refusal of every partition can
+lead to EndTxn and a fatal INVALID_TXN_STATE. Boundless producers need to
+reuse the transaction handle after abort. Keep upstream's new wait for an
+unresolved AddPartitionsToTxn, including retries during abort. Preserve
+the caller deadline, cancellation on destruction and the ability to
+resume an abort after timeout. Send EndTxn for actual participation or
+an uncertain outcome. Retain the fork's broker facts and resend rule
+above, including possible participation on an ambiguous AddOffsets reply.
+Native 0105 covers refusal, mixed results, delayed answers, timeout and
+recovery. Drop the backport when a release includes it, retaining the
+fork's separate resend and reply handling.
