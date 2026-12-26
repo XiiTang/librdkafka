@@ -166,7 +166,11 @@ rd_kafka_metadata0(rd_kafka_t *rk,
                 err = rko->rko_err;
                 if (err) {
                         if (errorp && err != RD_KAFKA_RESP_ERR__DESTROY_BROKER) {
-                                *errorp = rd_kafka_error_new(err, NULL);
+                                if (rko->rko_error) {
+                                        *errorp        = rko->rko_error;
+                                        rko->rko_error = NULL;
+                                } else
+                                        *errorp = rd_kafka_error_new(err, NULL);
                                 (*errorp)->reply = rd_kafka_broker_reply_copy(
                                     rko->rko_broker_reply);
                         }
@@ -1238,6 +1242,8 @@ done:
 err_parse:
         err = rkbuf->rkbuf_err;
 err:
+        if (request && err == RD_KAFKA_RESP_ERR__METADATA_LIMIT)
+                request->rkbuf_u.Metadata.exceeded_items = runtime_items;
         if (requested_topics) {
                 /* Failed requests shall purge cache hints for
                  * the requested topics. */

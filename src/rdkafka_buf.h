@@ -398,6 +398,8 @@ struct rd_kafka_buf_s { /* rd_kafka_buf_t */
                                     * decr_lock held. */
                         mtx_t *decr_lock;
 
+                        /* First over-limit count, not the final catalog size. */
+                        size_t exceeded_items;
                 } Metadata;
                 struct {
                         rd_kafka_msgbatch_t batch; /**< MessageSet/batch */

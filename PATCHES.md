@@ -258,6 +258,13 @@ these outcomes without losing the position.
 
 ### Broker discovery and Metadata refusals (Boundless #3139)
 
+Our initial limit error lost the count on the way to both callers. Keep
+the first rejected sum on this request and pass its description to the
+synchronous error or the refresh event. Stop parsing at the original
+boundary. The operation owns the error until a waiter takes it, including
+when the caller times out. Retry and cleanup rules are unchanged. Boundless
+tests check v0 opening, explicit full lookup and regex refresh separately.
+
 Upstream v2.16.0 can request just brokers internally. Its public metadata
 call passes a topic list even when no local topics are known. An empty list
 requests every topic, so the runtime bound prevented even opening a client

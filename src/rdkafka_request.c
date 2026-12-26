@@ -2824,10 +2824,18 @@ err:
                            rd_kafka_actions2str(actions));
         }
 
-        /* Refreshes and group callbacks have no application waiter. */
-        if (err == RD_KAFKA_RESP_ERR__METADATA_LIMIT &&
-            (!rko || rko->rko_op_cb))
-                rd_kafka_op_err(rk, err, "%s", rd_kafka_err2str(err));
+        if (err == RD_KAFKA_RESP_ERR__METADATA_LIMIT) {
+                char detail[192];
+                rd_snprintf(detail, sizeof(detail),
+                            "%s (count at refusal: %" PRIusz ")",
+                            rd_kafka_err2str(err),
+                            request->rkbuf_u.Metadata.exceeded_items);
+                /* Refreshes and group callbacks have no application waiter. */
+                if (!rko || rko->rko_op_cb)
+                        rd_kafka_op_err(rk, err, "%s", detail);
+                else
+                        rko->rko_error = rd_kafka_error_new(err, "%s", detail);
+        }
 
         /* Respond back to caller on non-retriable errors */
         if (rko && rko->rko_replyq.q) {
