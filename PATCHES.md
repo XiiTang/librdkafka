@@ -1131,3 +1131,13 @@ Boundless producers require a bad reply to fail through the request's normal
 parse error path, keeping retry, timeout and delivery handling intact.
 Native 0000 checks Produce v8 and v9 with empty, exact and invalid counts.
 Telemetry is independent. Drop this patch with the first fixed release.
+
+### LeaveGroup on cooperative close (Boundless #3322)
+
+Backport confluentinc/librdkafka #5613, 26b39a8e371301f550625b14a8d9f4f7be4c38f4.
+A classic cooperative member with no partitions could finish closing without
+leaving the group, making other members wait for the session timeout. Send
+LeaveGroup at termination when nothing is being revoked, or after pending
+unassignment and revoke-time commit. Keep the existing close timeout,
+cancellation and retry paths. Native 0197 exercises idle and assigned members
+and commit ordering. Drop this patch with the first fixed release.
