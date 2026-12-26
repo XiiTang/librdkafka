@@ -526,7 +526,7 @@ static const struct rd_kafka_err_desc rd_kafka_err_descs[] = {
               "Local: Partition population limit reached"),
     _ERR_DESC(RD_KAFKA_RESP_ERR__METADATA_LIMIT,
               "Local: Metadata reply exceeds "
-              _STRINGIFY(RD_KAFKA_RUNTIME_METADATA_MAX)
+              RD_KAFKA_METADATA_MAX_STR(RD_KAFKA_RUNTIME_METADATA_MAX)
               " topics and partitions combined"),
 
     _ERR_DESC(RD_KAFKA_RESP_ERR_UNKNOWN, "Unknown broker error"),

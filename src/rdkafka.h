@@ -960,6 +960,7 @@ RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_error_broker_reply(const rd_kafka_error_t *error);
 
 #define RD_KAFKA_RUNTIME_METADATA_MAX 4096
+#define RD_KAFKA_METADATA_MAX_STR(x) RD_STRINGIFY(x)
 
 /** First over-limit item count, or zero if absent. Also returns the bound. */
 RD_EXPORT uint64_t rd_kafka_error_metadata_items(const rd_kafka_error_t *error,
