@@ -1167,3 +1167,18 @@ fork's counted name for broker facts and allow a genuine empty broker name.
 Use the existing bad-message path with no new retries, timeout or cancellation
 behavior. Native 0000 exercises exact and mismatched names on all three APIs.
 Recheck when #5737 changes and retire when the upstream fix ships.
+
+### Classic leader accepts expanded topic names (Boundless #3528)
+
+In 2.16 the classic assignor evaluates a subscription received in JoinGroup
+as a local expression if it begins with a caret. The sender controls what
+the leader compiles in the Server process. Drop these entries when decoding
+the list, before either topic collection or matching. Preserve the member
+even with no remaining entries, including ownership and assignment state.
+Report the counted member ID, subscription index, generation and counted
+entry to Boundless synchronously once per entry. No rejoin, retry, timeout
+or shutdown changes. Local pattern expansion and the consumer protocol
+are separate. This intentionally loses the extension used by 0.9.0 and
+0.9.1 senders. The Boundless scripted classic leader regression checks
+SyncGroup and notifications. Reassess at each release for upstream support
+for literal-only member subscriptions with an observation hook.

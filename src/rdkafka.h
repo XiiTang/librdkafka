@@ -11913,6 +11913,15 @@ rd_kafka_error_t *rd_kafka_abort_transaction(rd_kafka_t *rk, int timeout_ms);
 
 /**@}*/
 
+/* A classic leader ignored a pattern in a JoinGroup subscription.
+ * Borrowed counted strings are valid only during the synchronous callback.
+ * One call per entry, with generation and zero-based subscription index. */
+typedef void (*rd_kafka_ignored_pattern_cb_t)(
+    void *opaque, int32_t generation, const char *member, size_t member_len,
+    int32_t index, const char *pattern, size_t pattern_len);
+RD_EXPORT void rd_kafka_conf_set_ignored_pattern_cb(
+    rd_kafka_conf_t *conf, rd_kafka_ignored_pattern_cb_t callback);
+
 /** Caller-owned transport hook. The stable instance identifier distinguishes
  * additional brokers from reconnection of an existing broker. */
 RD_EXPORT void rd_kafka_conf_set_runtime_connect_cb(rd_kafka_conf_t *, int (*)(int,const char *,uint64_t,void *));

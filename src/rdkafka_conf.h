@@ -250,6 +250,7 @@ struct rd_kafka_conf_s {
         int broker_population_max;
         int partition_population_max;
         int (*runtime_connect_cb)(int, const char *, uint64_t, void *);
+        rd_kafka_ignored_pattern_cb_t ignored_pattern_cb;
         rd_kafka_runtime_sasl_cb_t runtime_sasl_cb;
         int (*runtime_sasl_admit_cb)(const char *, void *);
         char *client_id_str;

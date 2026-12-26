@@ -2221,11 +2221,12 @@ rd_kafka_cgrp_assignor_handle_Metadata_op(rd_kafka_t *rk,
 static int rd_kafka_group_MemberMetadata_consumer_read(
     rd_kafka_broker_t *rkb,
     rd_kafka_group_member_t *rkgm,
-    const rd_kafkap_bytes_t *MemberMetadata) {
+    const rd_kafkap_bytes_t *MemberMetadata,
+    int32_t generation) {
 
         rd_kafka_buf_t *rkbuf;
         int16_t Version;
-        int32_t subscription_cnt;
+        int32_t subscription_cnt, index;
         rd_kafkap_bytes_t UserData;
         const int log_decode_errors = LOG_ERR;
         rd_kafka_resp_err_t err     = RD_KAFKA_RESP_ERR__BAD_MSG;
@@ -2250,10 +2251,23 @@ static int rd_kafka_group_MemberMetadata_consumer_read(
         rkgm->rkgm_subscription =
             rd_kafka_topic_partition_list_new(subscription_cnt);
 
-        while (subscription_cnt-- > 0) {
+        for (index = 0; index < subscription_cnt; index++) {
                 rd_kafkap_str_t Topic;
                 char *topic_name;
                 rd_kafka_buf_read_str(rkbuf, &Topic);
+                /* Classic members send expanded topic names. Never pass
+                 * a received expression to any of the assignors. */
+                if (Topic.len > 0 && Topic.str[0] == '^') {
+                        if (rkb && rkb->rkb_rk->rk_conf.ignored_pattern_cb) {
+                                rd_kafka_conf_t *conf = &rkb->rkb_rk->rk_conf;
+                                const rd_kafkap_str_t *id = rkgm->rkgm_member_id;
+                                conf->ignored_pattern_cb(
+                                    conf->opaque, generation, id->str,
+                                    RD_KAFKAP_STR_LEN(id), index, Topic.str,
+                                    Topic.len);
+                        }
+                        continue;
+                }
                 RD_KAFKAP_STR_DUPA(&topic_name, &Topic);
                 rd_kafka_topic_partition_list_add(
                     rkgm->rkgm_subscription, topic_name, RD_KAFKA_PARTITION_UA);
@@ -2461,7 +2475,7 @@ static void rd_kafka_cgrp_handle_JoinGroup(rd_kafka_t *rk,
                         rkgm->rkgm_generation = -1;
 
                         if (rd_kafka_group_MemberMetadata_consumer_read(
-                                rkb, rkgm, &MemberMetadata)) {
+                                rkb, rkgm, &MemberMetadata, GenerationId)) {
                                 /* Failed to parse this member's metadata,
                                  * ignore it. */
                         } else {
@@ -8469,8 +8483,8 @@ int unittest_member_metadata_serdes(void) {
                         version >= 3 ? rack_id : NULL);
 
                 /* Deserialize. */
-                rd_kafka_group_MemberMetadata_consumer_read(NULL, rkgm,
-                                                            member_metadata);
+                rd_kafka_group_MemberMetadata_consumer_read(
+                    NULL, rkgm, member_metadata, generation);
 
                 /* Compare results. */
                 RD_UT_ASSERT(rkgm->rkgm_subscription->cnt ==
