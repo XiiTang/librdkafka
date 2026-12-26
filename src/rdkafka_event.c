@@ -509,3 +509,8 @@ rd_kafka_event_broker_reply(const rd_kafka_event_t *event) {
                 return event->rko_u.err.rkm.rkm_broker_reply;
         return rd_kafka_error_broker_reply(event->rko_error);
 }
+
+uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
+                                       uint64_t *maximum) {
+        return rd_kafka_error_metadata_items(event->rko_error, maximum);
+}

@@ -959,6 +959,12 @@ typedef struct rd_kafka_broker_reply_s {
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_error_broker_reply(const rd_kafka_error_t *error);
 
+#define RD_KAFKA_RUNTIME_METADATA_MAX 4096
+
+/** First over-limit item count, or zero if absent. Also returns the bound. */
+RD_EXPORT uint64_t rd_kafka_error_metadata_items(const rd_kafka_error_t *error,
+                                                uint64_t *maximum);
+
 /**
  * @brief Free and destroy an error object.
  *
@@ -11935,6 +11941,10 @@ RD_EXPORT void rd_kafka_conf_set_runtime_sasl_cb(rd_kafka_conf_t *conf,
  * NULL means no decoded reply belongs to this result, including local errors. */
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_event_broker_reply(const rd_kafka_event_t *event);
+
+/** Same measurement as rd_kafka_error_metadata_items for queued errors. */
+RD_EXPORT uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
+                                                uint64_t *maximum);
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_message_broker_reply(const rd_kafka_message_t *message);
 RD_EXPORT const rd_kafka_broker_reply_t *

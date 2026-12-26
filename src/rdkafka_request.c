@@ -2831,10 +2831,23 @@ err:
                             rd_kafka_err2str(err),
                             request->rkbuf_u.Metadata.exceeded_items);
                 /* Refreshes and group callbacks have no application waiter. */
-                if (!rko || rko->rko_op_cb)
-                        rd_kafka_op_err(rk, err, "%s", detail);
-                else
+                if (!rko || rko->rko_op_cb) {
+                        if (rk->rk_conf.enabled_events & RD_KAFKA_EVENT_ERROR) {
+                                rd_kafka_op_t *event =
+                                    rd_kafka_op_new(RD_KAFKA_OP_ERR);
+                                event->rko_err = err;
+                                event->rko_u.err.errstr = rd_strdup(detail);
+                                event->rko_error = rd_kafka_error_new(err, NULL);
+                                event->rko_error->metadata_items =
+                                    request->rkbuf_u.Metadata.exceeded_items;
+                                rd_kafka_q_enq(rk->rk_rep, event);
+                        } else
+                                rd_kafka_log(rk, LOG_ERR, "ERROR", "%s", detail);
+                } else {
                         rko->rko_error = rd_kafka_error_new(err, "%s", detail);
+                        rko->rko_error->metadata_items =
+                            request->rkbuf_u.Metadata.exceeded_items;
+                }
         }
 
         /* Respond back to caller on non-retriable errors */

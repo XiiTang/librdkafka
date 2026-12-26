@@ -725,7 +725,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
         /* Read TopicMetadata */
         rd_kafka_buf_read_arraycnt(rkbuf, &md->topic_cnt, RD_KAFKAP_TOPICS_MAX);
         runtime_items = md->topic_cnt;
-        if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) {
+        if (rk->rk_conf.runtime_connect_cb && runtime_items > RD_KAFKA_RUNTIME_METADATA_MAX) {
                 err = RD_KAFKA_RESP_ERR__METADATA_LIMIT;
                 goto err;
         }
@@ -762,7 +762,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
                 rd_kafka_buf_read_arraycnt(rkbuf, &md->topics[i].partition_cnt,
                                            RD_KAFKAP_PARTITIONS_MAX);
                 runtime_items += md->topics[i].partition_cnt;
-                if (rk->rk_conf.runtime_connect_cb && runtime_items > 4096) {
+                if (rk->rk_conf.runtime_connect_cb && runtime_items > RD_KAFKA_RUNTIME_METADATA_MAX) {
                         err = RD_KAFKA_RESP_ERR__METADATA_LIMIT;
                         goto err;
                 }

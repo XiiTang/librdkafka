@@ -1112,3 +1112,12 @@ mock broker to the decoder.
   internal list. It now uses the position it found. Boundless reaches it from
   watermarks, offsets_for_times and delete_records.
   Test a_sparse_partition_keeps_its_own_leader_epoch.
+
+### Metadata limit as data (Boundless #3139)
+
+The previous extension preserved the first refused count only in prose.
+Keep it on the owned error, including copies and queued refresh errors.
+The two getters return that count and the parser's maximum. Keep the event
+description, disabled-event logging, disposal, retry and deadline behavior.
+Boundless Kafka Program tests read the measurements on opening, explicit
+lookup and background refresh. Retire with the runtime Metadata guard.

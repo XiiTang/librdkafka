@@ -40,6 +40,7 @@ typedef struct rd_kafka_broker_s rd_kafka_broker_t;
  */
 
 struct rd_kafka_error_s {
+        uint64_t metadata_items; /**< First count above the runtime limit. */
         rd_kafka_broker_reply_t *reply; /**< Owned correlated wire result. */
         rd_kafka_resp_err_t code; /**< Error code. */
         char *errstr;             /**< Human readable error string, allocated

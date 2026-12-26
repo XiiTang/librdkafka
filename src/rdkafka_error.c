@@ -63,6 +63,7 @@ rd_kafka_error_new_v(rd_kafka_resp_err_t code, const char *fmt, va_list ap) {
         }
 
         error                     = rd_malloc(sizeof(*error) + strsz);
+        error->metadata_items     = 0;
         error->reply              = NULL;
         error->code               = code;
         error->fatal              = rd_false;
@@ -89,6 +90,7 @@ rd_kafka_error_t *rd_kafka_error_copy(const rd_kafka_error_t *src) {
 
         error                     = rd_malloc(sizeof(*error) + strsz);
         error->reply              = rd_kafka_broker_reply_copy(src->reply);
+        error->metadata_items     = src->metadata_items;
         error->code               = src->code;
         error->fatal              = src->fatal;
         error->retriable          = src->retriable;
@@ -311,4 +313,10 @@ rd_kafka_error_t *rd_kafka_error_new_with_reply(
         va_end(ap);
         error->reply = rd_kafka_broker_reply_copy(reply);
         return error;
+}
+
+uint64_t rd_kafka_error_metadata_items(const rd_kafka_error_t *error,
+                                       uint64_t *maximum) {
+        *maximum = RD_KAFKA_RUNTIME_METADATA_MAX;
+        return error ? error->metadata_items : 0;
 }
