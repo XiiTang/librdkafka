@@ -3222,6 +3222,13 @@ rd_kafka_ConfigResource_get_single_broker_id(const rd_list_t *configs,
 
 
 
+/* Resource names are non-null and matched as C strings. The empty
+ * BROKER name selects cluster defaults. */
+static rd_bool_t rd_kafka_ConfigResource_name_valid(const rd_kafkap_str_t *name) {
+        return !RD_KAFKAP_STR_IS_NULL(name) &&
+               (!name->len || !memchr(name->str, 0, name->len));
+}
+
 /**
  * @brief Parse AlterConfigsResponse and create ADMIN_RESULT op.
  */
@@ -3275,12 +3282,9 @@ rd_kafka_AlterConfigsResponse_parse(rd_kafka_op_t *rko_req,
                 rd_kafka_buf_read_str(reply, &error_msg);
                 rd_kafka_buf_read_i8(reply, &config_resource_type);
                 rd_kafka_buf_read_str(reply, &kres_name);
-                /* The empty BROKER name denotes cluster defaults. */
-                if (config_resource_type == RD_KAFKA_CONFIG_RESOURCE_BROKER &&
-                    (RD_KAFKAP_STR_IS_NULL(&kres_name) ||
-                     (kres_name.len > 0 && kres_name.str[0] == 0)))
+                if (!rd_kafka_ConfigResource_name_valid(&kres_name))
                         rd_kafka_buf_parse_fail(
-                            reply, "Invalid AlterConfigs default broker name");
+                            reply, "Invalid ConfigResource name");
                 RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
                 rd_kafka_buf_skip_tags(reply);
 
@@ -3486,6 +3490,9 @@ rd_kafka_IncrementalAlterConfigsResponse_parse(rd_kafka_op_t *rko_req,
                 rd_kafka_buf_read_str(reply, &error_msg);
                 rd_kafka_buf_read_i8(reply, &config_resource_type);
                 rd_kafka_buf_read_str(reply, &kres_name);
+                if (!rd_kafka_ConfigResource_name_valid(&kres_name))
+                        rd_kafka_buf_parse_fail(
+                            reply, "Invalid ConfigResource name");
                 RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
                 rd_kafka_buf_skip_tags(reply);
 
@@ -3762,6 +3769,9 @@ rd_kafka_DescribeConfigsResponse_parse(rd_kafka_op_t *rko_req,
                 rd_kafka_buf_read_str(reply, &error_msg);
                 rd_kafka_buf_read_i8(reply, &config_resource_type);
                 rd_kafka_buf_read_str(reply, &kres_name);
+                if (!rd_kafka_ConfigResource_name_valid(&kres_name))
+                        rd_kafka_buf_parse_fail(
+                            reply, "Invalid ConfigResource name");
                 RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
 
                 res_type = rd_kafka_ConfigResourceType_to_ResourceType(
@@ -10239,8 +10249,92 @@ static int ut_ListConsumerGroups_response_merge(void) {
         RD_UT_PASS();
 }
 
+/* A successful response for "t\0other" must not match a request for "t". */
+static int ut_ConfigResource_names(void) {
+        static const struct {
+                rd_kafka_op_type_t op;
+                rd_kafka_event_type_t event;
+                struct rd_kafka_admin_worker_cbs cbs;
+        } cases[] = {
+            {RD_KAFKA_OP_ALTERCONFIGS,
+             RD_KAFKA_EVENT_ALTERCONFIGS_RESULT,
+             {NULL, rd_kafka_AlterConfigsResponse_parse}},
+            {RD_KAFKA_OP_INCREMENTALALTERCONFIGS,
+             RD_KAFKA_EVENT_INCREMENTALALTERCONFIGS_RESULT,
+             {NULL, rd_kafka_IncrementalAlterConfigsResponse_parse}},
+            {RD_KAFKA_OP_DESCRIBECONFIGS,
+             RD_KAFKA_EVENT_DESCRIBECONFIGS_RESULT,
+             {NULL, rd_kafka_DescribeConfigsResponse_parse}},
+        };
+        static const char name[] = "t\0other";
+        rd_kafka_t *rk         = rd_kafka_new(RD_KAFKA_PRODUCER, NULL, NULL, 0);
+        rd_kafka_broker_t *rkb = rd_kafka_broker_add_logical(rk, "unittest");
+        size_t i;
+        int invalid;
+        int fails = 0;
+
+        for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                for (invalid = 0; invalid <= 1; invalid++) {
+                        rd_kafka_op_t *result = NULL;
+                        rd_kafka_op_t *req    = rd_kafka_admin_request_op_new(
+                            rk, cases[i].op, cases[i].event, &cases[i].cbs,
+                            NULL, rk->rk_rep);
+                        rd_kafka_buf_t *reply = rd_kafka_buf_new(1, 64);
+                        rd_kafka_resp_err_t err;
+                        rd_bool_t matched;
+                        char errstr[128];
+
+                        rd_list_init(&req->rko_u.admin_request.args, 1,
+                                     rd_kafka_ConfigResource_free);
+                        rd_list_add(&req->rko_u.admin_request.args,
+                                    rd_kafka_ConfigResource_new(
+                                        RD_KAFKA_RESOURCE_TOPIC, "t"));
+
+                        rd_kafka_broker_keep(rkb);
+                        reply->rkbuf_rkb = rkb;
+                        rd_kafka_buf_write_i32(reply, 0); /* Throttle time */
+                        rd_kafka_buf_write_arraycnt(reply, 1);
+                        rd_kafka_buf_write_i16(reply, 0); /* Success */
+                        rd_kafka_buf_write_str(reply, NULL, -1);
+                        rd_kafka_buf_write_i8(reply,
+                                              RD_KAFKA_CONFIG_RESOURCE_TOPIC);
+                        rd_kafka_buf_write_str(reply, name,
+                                               invalid ? sizeof(name) - 1 : 1);
+                        if (cases[i].op == RD_KAFKA_OP_DESCRIBECONFIGS)
+                                rd_kafka_buf_write_i32(reply,
+                                                       0); /* No entries */
+                        rd_slice_init_full(&reply->rkbuf_reader,
+                                           &reply->rkbuf_buf);
+
+                        err = cases[i].cbs.parse(req, &result, reply, errstr,
+                                                 sizeof(errstr));
+                        matched = result &&
+                                  rd_list_elem(
+                                      &result->rko_u.admin_result.results, 0);
+                        if (invalid
+                                ? (err != RD_KAFKA_RESP_ERR__BAD_MSG || result)
+                                : (err || !matched)) {
+                                RD_UT_SAY(
+                                    "op %d, embedded NUL %d: unexpected result "
+                                    "%s",
+                                    cases[i].op, invalid,
+                                    rd_kafka_err2str(err));
+                                fails++;
+                        }
+                        if (result)
+                                rd_kafka_op_destroy(result);
+                        rd_kafka_op_destroy(req);
+                        rd_kafka_buf_destroy(reply);
+                }
+        }
+        rd_kafka_broker_destroy(rkb);
+        rd_kafka_destroy(rk);
+        return fails;
+}
+
 int unittest_admin(void) {
         int fails = 0;
+        fails += ut_ConfigResource_names();
         fails += ut_ListConsumerGroups_response_merge();
         return fails;
 }

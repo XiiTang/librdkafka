@@ -1156,3 +1156,14 @@ above, including possible participation on an ambiguous AddOffsets reply.
 Native 0105 covers refusal, mixed results, delayed answers, timeout and
 recovery. Drop the backport when a release includes it, retaining the
 fork's separate resend and reply handling.
+
+### Counted configuration names (Boundless #2453)
+
+Adapt the pending confluentinc/librdkafka PR #5737 (4fa82d83ee53a6bf187c4dd2037646b725acdbc7).
+2.16 matches a C string prefix, so a successful reply can name a different
+resource from the one Boundless asked to alter or describe. Reject embedded
+NUL and null names before conversion in all three config parsers. Keep the
+fork's counted name for broker facts and allow a genuine empty broker name.
+Use the existing bad-message path with no new retries, timeout or cancellation
+behavior. Native 0000 exercises exact and mismatched names on all three APIs.
+Recheck when #5737 changes and retire when the upstream fix ships.
