@@ -1121,3 +1121,13 @@ The two getters return that count and the parser's maximum. Keep the event
 description, disabled-event logging, disposal, retry and deadline behavior.
 Boundless Kafka Program tests read the measurements on opening, explicit
 lookup and background refresh. Retire with the runtime Metadata guard.
+
+### Produce record errors (Boundless #3322)
+
+Backport the Produce changes and request unit test of confluentinc/librdkafka
+#5580, fd6854d10f3d6b907a1af42278cf424b0a04fc03. In 2.16 the decoder
+allocates a record error array without checking its count against the batch.
+Boundless producers require a bad reply to fail through the request's normal
+parse error path, keeping retry, timeout and delivery handling intact.
+Native 0000 checks Produce v8 and v9 with empty, exact and invalid counts.
+Telemetry is independent. Drop this patch with the first fixed release.
