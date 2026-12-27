@@ -803,6 +803,23 @@ static size_t rd_kafka_msgset_writer_write_msg(rd_kafka_msgset_writer_t *msetw,
         return outlen;
 }
 
+/* Return whether this record would lose a field on the selected leader. */
+static int rd_kafka_msgset_missing_fields(rd_kafka_msgset_writer_t *msetw,
+                                          rd_kafka_msg_t *rkm,
+                                          rd_kafka_produce_format_t *format) {
+        int headers = rkm->rkm_headers && rd_kafka_header_cnt(rkm->rkm_headers);
+        int timestamp = msetw->msetw_MsgVersion == 0 &&
+                        rkm->rkm_u.producer.timestamp_exact;
+        if (!headers && !timestamp)
+                return 0;
+        format->broker_id = msetw->msetw_rkb->rkb_nodeid;
+        format->api_version = msetw->msetw_ApiVersion;
+        format->magic = (int8_t)msetw->msetw_MsgVersion;
+        format->missing_headers |= headers;
+        format->missing_timestamp |= timestamp;
+        return 1;
+}
+
 /**
  * @brief Write as many messages from the given message queue to
  *        the messageset.
@@ -832,6 +849,20 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
         msetw->msetw_firstmsg.timestamp = rkm->rkm_timestamp;
 
         rd_kafka_msgbatch_set_first_msg(msetw->msetw_batch, rkm);
+
+        /* A retry must retain the original sequence span. Inspect it before
+         * applying wire limits: the legacy encoding can run out of space
+         * before we reach the record requiring a newer format. */
+        if (unlikely(msetw->msetw_MsgVersion < 2 &&
+                     msetw->msetw_batch->last_msgid)) {
+                rd_kafka_msg_t *item;
+                TAILQ_FOREACH(item, &rkmq->rkmq_msgs, rkm_link) {
+                        if (item->rkm_u.producer.msgid >
+                            msetw->msetw_batch->last_msgid)
+                                break;
+                        rd_kafka_msgset_missing_fields(msetw, item, refusal);
+                }
+        }
 
         /*
          * Write as many messages as possible until buffer is full
@@ -865,9 +896,10 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
                  * The actual messageset size is enforced by the broker. */
                 if (unlikely(
                         msgcnt == msetw->msetw_msgcntmax ||
-                        (msgcnt > 0 && len + rd_kafka_msg_wire_size(
-                                                 rkm, msetw->msetw_MsgVersion) >
-                                           max_msg_size))) {
+                        (msgcnt > 0 && !refusal->missing_headers &&
+                         !refusal->missing_timestamp &&
+                         len + rd_kafka_msg_wire_size(rkm, msetw->msetw_MsgVersion) >
+                             max_msg_size))) {
                         rd_rkb_dbg(rkb, MSG, "PRODUCE",
                                    "%.*s [%" PRId32
                                    "]: "
@@ -884,22 +916,14 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
                         break;
                 }
 
-                /* An initial batch can end before an unencodable record.
-                 * An idempotent retry must retain its original sequence
-                 * span, even if the new leader has an older format. */
-                if (unlikely(msetw->msetw_MsgVersion < 2)) {
-                        int headers = rkm->rkm_headers &&
-                                      rd_kafka_header_cnt(rkm->rkm_headers);
-                        int timestamp = msetw->msetw_MsgVersion == 0 &&
-                                        rkm->rkm_u.producer.timestamp_exact;
-                        if (headers || timestamp) {
-                                if (msgcnt && !msetw->msetw_batch->last_msgid)
+                /* A fresh batch can send its encodable prefix first. */
+                if (unlikely(msetw->msetw_MsgVersion < 2 &&
+                             !msetw->msetw_batch->last_msgid)) {
+                        rd_kafka_produce_format_t fields = {0};
+                        if (rd_kafka_msgset_missing_fields(msetw, rkm, &fields)) {
+                                if (msgcnt)
                                         break;
-                                refusal->broker_id = rkb->rkb_nodeid;
-                                refusal->api_version = msetw->msetw_ApiVersion;
-                                refusal->magic = (int8_t)msetw->msetw_MsgVersion;
-                                refusal->missing_headers |= headers;
-                                refusal->missing_timestamp |= timestamp;
+                                *refusal = fields;
                         }
                 }
 

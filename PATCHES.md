@@ -1296,3 +1296,9 @@ with a timestamp in its middle and checks flight count, all delivery
 reports and prior persistence uncertainty. No changes to cancellation,
 timeout, backoff or close. Boundless uses this through rust-rdkafka's
 BaseProducer and the Kafka delivery conversion in output.rs.
+
+For a legacy retry, inspect the span before sizing it. The request unit
+ut_legacy_produce_retry builds a fitting magic 2 batch, times it out and
+downgrades to magic 1. Its final header lies beyond the legacy byte cut.
+Only a refused span bypasses wire size checks. The consistency check
+for incomplete retries stays in place.

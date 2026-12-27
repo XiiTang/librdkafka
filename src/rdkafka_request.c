@@ -7128,6 +7128,106 @@ static int ut_create_msgs(rd_kafka_msgq_t *rkmq, uint64_t msgid, int cnt) {
         return cnt;
 }
 
+/* Magic 2 fits in one request. Magic 1 needs 34 bytes per entry and
+ * would hit the byte limit before the last record's header. */
+static int ut_legacy_produce_retry(void) {
+        static char value[9980];
+        rd_kafka_conf_t *conf = rd_kafka_conf_new();
+        rd_kafka_pid_t pid = {.id = 1000, .epoch = 0};
+        rd_kafka_Produce_result_t result = {.offset = RD_KAFKA_OFFSET_INVALID,
+                                             .timestamp = -1};
+        rd_kafka_t *rk;
+        rd_kafka_broker_t *rkb;
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_msgq_t *q;
+        rd_kafka_msg_t *rkm;
+        rd_kafka_buf_t *request;
+        rd_kafka_queue_t *events;
+        rd_kafka_event_t *event;
+        const rd_kafka_produce_format_t *format;
+        size_t size;
+        int i;
+
+        RD_UT_SAY("Rejecting a retry beyond the legacy byte cut");
+        rd_kafka_conf_set(conf, "enable.idempotence", "true", NULL, 0);
+        rd_kafka_conf_set_events(conf, RD_KAFKA_EVENT_DR);
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, NULL, 0);
+        RD_UT_ASSERT(rk, "failed to create producer");
+        events = rd_kafka_queue_get_main(rk);
+        rkb = rd_kafka_broker_add_logical(rk, "unittest");
+        rd_kafka_broker_lock(rkb);
+        rkb->rkb_features = RD_KAFKA_FEATURE_UNITTEST | RD_KAFKA_FEATURE_ALL;
+        rd_kafka_broker_unlock(rkb);
+        rktp = rd_kafka_toppar_get2(rk, "t", 0, rd_false, rd_true);
+        RD_UT_ASSERT(rktp, "missing partition");
+        rd_ut_kafka_topic_set_topic_exists(rktp->rktp_rkt, 1, -1);
+        rd_kafka_idemp_set_state(rk, RD_KAFKA_IDEMP_STATE_WAIT_PID);
+        rd_kafka_idemp_pid_update(rkb, pid);
+        pid = rd_kafka_idemp_get_pid(rk);
+        rd_kafka_toppar_pid_change(rktp, pid, 1);
+
+        q = &rktp->rktp_xmit_msgq;
+        for (i = 1; i <= 100; i++) {
+                rkm = ut_rd_kafka_msg_new(0);
+                rkm->rkm_u.producer.msgid = i;
+                rkm->rkm_ts_enq = rd_clock();
+                rkm->rkm_ts_timeout = rkm->rkm_ts_enq + 900000000;
+                rkm->rkm_payload = value;
+                rkm->rkm_len = sizeof(value);
+                rkm->rkm_u.producer.timestamp_exact = rd_true;
+                if (i == 100) {
+                        rkm->rkm_headers = rd_kafka_headers_new(1);
+                        rd_kafka_header_add(rkm->rkm_headers, "h", 1, "v", 1);
+                }
+                rd_kafka_msgq_enq(q, rkm);
+        }
+        request = rd_kafka_msgset_create_ProduceRequest(rkb, rktp, q, pid, 1,
+                                                         &size);
+        RD_UT_ASSERT(request && !rd_kafka_msgq_len(q) && size < 1000000,
+                     "modern batch did not fit");
+        rd_kafka_msgbatch_handle_Produce_result(
+            rkb, &request->rkbuf_batch, RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT,
+            &result, request);
+        rd_kafka_buf_destroy(request);
+        rd_kafka_toppar_lock(rktp);
+        rd_kafka_msgq_move(q, &rktp->rktp_msgq);
+        rd_kafka_toppar_unlock(rktp);
+        RD_UT_ASSERT(rd_kafka_msgq_len(q) == 100, "missing retry");
+        TAILQ_FOREACH(rkm, &q->rkmq_msgs, rkm_link)
+                rkm->rkm_u.producer.ts_backoff = 0;
+
+        rd_kafka_broker_lock(rkb);
+        rkb->rkb_features = RD_KAFKA_FEATURE_UNITTEST | RD_KAFKA_FEATURE_MSGVER1;
+        rd_kafka_broker_unlock(rkb);
+        RD_UT_ASSERT(rd_kafka_ProduceRequest(rkb, rktp, pid, 1) == 100,
+                     "retry did not complete as one span");
+        RD_UT_ASSERT(!rd_kafka_msgq_len(q) &&
+                         !rd_kafka_bufq_cnt(&rkb->rkb_outbufs) &&
+                         !rd_atomic32_get(&rktp->rktp_msgs_inflight) &&
+                         !rd_kafka_fatal_error(rk, NULL, 0),
+                     "unexpected transmission, flight count or fatal error");
+        event = rd_kafka_queue_poll(events, 1000);
+        RD_UT_ASSERT(event && rd_kafka_event_message_count(event) == 100,
+                     "missing retry reports");
+        format = rd_kafka_event_produce_format(event);
+        RD_UT_ASSERT(format && format->magic == 1 && format->missing_headers &&
+                         !format->missing_timestamp,
+                     "wrong format refusal");
+        for (i = 0; i < 100; i++) {
+                const rd_kafka_message_t *msg = rd_kafka_event_message_next(event);
+                RD_UT_ASSERT(msg && msg->err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE &&
+                                 rd_kafka_message_status(msg) ==
+                                     RD_KAFKA_MSG_STATUS_POSSIBLY_PERSISTED,
+                             "lost retry status");
+        }
+        rd_kafka_event_destroy(event);
+        rd_kafka_queue_destroy(events);
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_broker_destroy(rkb);
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
 /**
  * @brief Idempotent Producer request/response unit tests
  *
@@ -7614,6 +7714,7 @@ int unittest_request(void) {
 
         fails += unittest_ListOffsets_timestamp();
         fails += unittest_idempotent_producer();
+        fails += ut_legacy_produce_retry();
         fails += unittest_handle_Produce_record_errors();
         fails += unittest_handle_GetTelemetrySubscriptions();
 
