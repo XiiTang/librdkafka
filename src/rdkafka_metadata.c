@@ -35,6 +35,7 @@
 #include "rdkafka_request.h"
 #include "rdkafka_idempotence.h"
 #include "rdkafka_metadata.h"
+#include "rdunittest.h"
 
 #include <string.h>
 #include <stdarg.h>
@@ -550,6 +551,58 @@ static void rd_kafka_metadata_decommission_unavailable_brokers(
         rd_kafka_wrunlock(rk);
 }
 
+static rd_bool_t rd_kafka_runtime_metadata_alloc(rd_tmpabuf_t *tbuf,
+                                                 size_t wire,
+                                                 int32_t broker_cnt,
+                                                 rd_bool_t compute_racks) {
+        /* Strings and replica/ISR arrays fit in the wire length.
+         * Charge up to eight more bytes per string for the terminator
+         * and alignment. Each rack pointer replaces a replica id. */
+        size_t topic = RD_ROUNDUP(sizeof(rd_kafka_metadata_topic_t), 8) +
+                       RD_ROUNDUP(sizeof(rd_kafka_metadata_topic_internal_t), 8) + 8;
+        size_t part = RD_ROUNDUP(sizeof(rd_kafka_metadata_partition_t), 8) +
+                      RD_ROUNDUP(sizeof(rd_kafka_metadata_partition_internal_t), 8) +
+                      3 * 7; /* replica, ISR and rack array padding */
+        /* Even v0 has at least eight bytes per topic or partition.
+         * The runtime checks their combined count before allocating. */
+        size_t items = RD_MIN(wire / 8, RD_KAFKA_RUNTIME_METADATA_MAX);
+        size_t scale = compute_racks ? 1 + sizeof(char *) / 4 : 1;
+        rd_tmpabuf_add_alloc(tbuf, broker_cnt * sizeof(rd_kafka_metadata_broker_internal_t));
+        /* Both the original and the sorted broker array. */
+        rd_tmpabuf_add_alloc_times(tbuf, broker_cnt * sizeof(rd_kafka_metadata_broker_t), 2);
+        rd_tmpabuf_add_alloc(tbuf, 16 * broker_cnt + 8); /* host, rack, cluster */
+        rd_tmpabuf_add_alloc(tbuf, items * RD_MAX(topic, part));
+        if (wire > (SIZE_MAX - tbuf->size - 7) / scale)
+                return rd_false;
+        rd_tmpabuf_add_alloc(tbuf, wire * scale);
+        /* rd_malloc asserts on allocation failure. */
+        tbuf->buf = malloc(tbuf->size);
+        return tbuf->buf != NULL;
+}
+
+int unittest_metadata_layout(void) {
+        rd_tmpabuf_t buf;
+        int i;
+        /* One v0 topic per partition, ten name bytes, one replica and ISR. */
+        rd_tmpabuf_new(&buf, 0, rd_false);
+        RD_UT_ASSERT(rd_kafka_runtime_metadata_alloc(&buf, 2000 * 44, 0, rd_false),
+                     "allocating short-name reply");
+        RD_UT_ASSERT(rd_tmpabuf_alloc(&buf, 2000 * sizeof(rd_kafka_metadata_topic_t)) &&
+                     rd_tmpabuf_alloc(&buf, 2000 * sizeof(rd_kafka_metadata_topic_internal_t)),
+                     "topic arrays");
+        for (i = 0; i < 2000; i++)
+                RD_UT_ASSERT(rd_tmpabuf_alloc(&buf, 11) &&
+                             rd_tmpabuf_alloc(&buf, sizeof(rd_kafka_metadata_partition_t)) &&
+                             rd_tmpabuf_alloc(&buf, sizeof(rd_kafka_metadata_partition_internal_t)) &&
+                             rd_tmpabuf_alloc(&buf, 4) && rd_tmpabuf_alloc(&buf, 4),
+                             "short-name topic %d", i);
+        rd_tmpabuf_destroy(&buf);
+        rd_tmpabuf_new(&buf, 0, rd_false);
+        RD_UT_ASSERT(!rd_kafka_runtime_metadata_alloc(&buf, SIZE_MAX, 1, rd_true) &&
+                     !buf.buf, "overflow must refuse allocation");
+        RD_UT_PASS();
+}
+
 /* Internal implementation for parsing Metadata. */
 static rd_kafka_resp_err_t
 rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
@@ -564,6 +617,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
         rd_kafka_metadata_internal_t *mdi = NULL;
         rd_kafka_metadata_t *md           = NULL;
         size_t rkb_namelen;
+        int32_t broker_cnt;
         const int log_decode_errors  = LOG_ERR;
         rd_list_t *missing_topics    = NULL;
         rd_list_t *missing_topic_ids = NULL;
@@ -622,19 +676,29 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
                 missing_topic_ids =
                     rd_list_copy(requested_topic_ids, rd_list_Uuid_copy, NULL);
 
+        rd_tmpabuf_new(&tbuf, 0, rd_false /*dont assert on fail*/);
+        if (ApiVersion >= 3)
+                rd_kafka_buf_read_throttle_time(rkbuf);
+        rd_kafka_buf_read_arraycnt(rkbuf, &broker_cnt, RD_KAFKAP_BROKERS_MAX);
+        if (broker_cnt < 0)
+                rd_kafka_buf_parse_fail(rkbuf, "Null Metadata broker array");
+
         rd_kafka_broker_lock(rkb);
         rkb_namelen = strlen(rkb->rkb_name) + 1;
-        /* We assume that the marshalled representation is
-         * no more than 4 times larger than the wire representation.
-         * This is increased to 5 times in case if we want to compute partition
-         * to rack mapping. */
-        rd_tmpabuf_new(&tbuf, 0, rd_false /*dont assert on fail*/);
         rd_tmpabuf_add_alloc(&tbuf, sizeof(*mdi));
         rd_tmpabuf_add_alloc(&tbuf, rkb_namelen);
-        rd_tmpabuf_add_alloc(&tbuf, rkbuf->rkbuf_totlen *
-                                        (4 + (compute_racks ? 1 : 0)));
-
-        rd_tmpabuf_finalize(&tbuf);
+        if (rk->rk_conf.runtime_connect_cb) {
+                if (!rd_kafka_runtime_metadata_alloc(
+                        &tbuf, rkbuf->rkbuf_totlen, broker_cnt, compute_racks)) {
+                        rd_kafka_broker_unlock(rkb);
+                        err = RD_KAFKA_RESP_ERR__CRIT_SYS_RESOURCE;
+                        goto err;
+                }
+        } else {
+                rd_tmpabuf_add_alloc(&tbuf, rkbuf->rkbuf_totlen *
+                                                (4 + (compute_racks ? 1 : 0)));
+                rd_tmpabuf_finalize(&tbuf);
+        }
 
         if (!(mdi = rd_tmpabuf_alloc(&tbuf, sizeof(*mdi)))) {
                 rd_kafka_broker_unlock(rkb);
@@ -649,12 +713,7 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
             rd_tmpabuf_write(&tbuf, rkb->rkb_name, rkb_namelen);
         rd_kafka_broker_unlock(rkb);
 
-        if (ApiVersion >= 3)
-                rd_kafka_buf_read_throttle_time(rkbuf);
-
-        /* Read Brokers */
-        rd_kafka_buf_read_arraycnt(rkbuf, &md->broker_cnt,
-                                   RD_KAFKAP_BROKERS_MAX);
+        md->broker_cnt = broker_cnt;
 
         if (!(md->brokers = rd_tmpabuf_alloc(&tbuf, md->broker_cnt *
                                                         sizeof(*md->brokers))))

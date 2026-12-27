@@ -1323,3 +1323,20 @@ the call. The limit, returned code, queue accounting, accepted record
 ownership, retry, delivery and close remain unchanged. The msg unit
 ut_local_produce_size checks the key, payload, header and framing.
 Remove this extension if upstream returns equivalent per-call facts.
+
+## Boundless #3723 · Runtime Metadata storage
+
+The runtime's borrowed reply adds a pointer to each internal topic.
+Even the unextended layout can outgrow v2.16.0's four wire lengths
+for short names. Master 9f2e1607 still uses that estimate. For runtime
+connections count the broker arrays and allow for the larger decoded
+item, capped by both the frame and our existing combined item limit.
+This also covers the optional replica rack pointers. A null broker array
+is malformed. An allocation failure returns CRIT_SYS_RESOURCE through
+the existing cleanup instead of asserting. Retry and cache policy stay
+unchanged. Other clients retain the upstream estimate.
+
+Boundless NativeClient::connect needs the full v0 fallback to fit.
+Run 0000 metadata_layout and the Program's short and long name opening
+cases. Recheck on upgrade and drop this once upstream sizing covers
+our extended layout. No matching upstream fix found at 9f2e1607.
