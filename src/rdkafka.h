@@ -959,6 +959,20 @@ typedef struct rd_kafka_broker_reply_s {
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_error_broker_reply(const rd_kafka_error_t *error);
 
+/** Admission that selected the first fatal population error. Borrowed
+ *  from the error. The name is the broker host or topic, id is the node
+ *  or desired partition (-1 if unknown or not applicable). */
+typedef struct rd_kafka_population_s {
+        int32_t held;
+        int32_t requested;
+        int32_t id;
+        uint16_t port;
+        int growth;
+        const char *name;
+} rd_kafka_population_t;
+RD_EXPORT const rd_kafka_population_t *
+rd_kafka_error_population(const rd_kafka_error_t *error);
+
 #define RD_KAFKA_RUNTIME_METADATA_MAX 4096
 #define RD_KAFKA_METADATA_MAX_STR(x) RD_STRINGIFY(x)
 

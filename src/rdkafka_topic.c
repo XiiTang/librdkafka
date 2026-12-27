@@ -358,7 +358,8 @@ rd_kafka_topic_t *rd_kafka_topic_new0(rd_kafka_t *rk,
         }
 
         /* The UA partition handle created below. */
-        if (rd_kafka_partition_population_admit(rk, 1, "Topic creation")) {
+        if (rd_kafka_partition_population_admit(
+                rk, topic, -1, rd_false, 1, "Topic creation")) {
                 if (do_lock)
                         rd_kafka_wrunlock(rk);
                 rd_kafka_topic_conf_destroy(conf);
@@ -1151,7 +1152,8 @@ static int rd_kafka_topic_partition_cnt_update(rd_kafka_topic_t *rkt,
                                 added--;
                 }
                 if (rd_kafka_partition_population_admit(
-                        rk, added, "Topic partition count growth"))
+                        rk, rkt->rkt_topic->str, -1, rd_true, added,
+                        "Topic partition count growth"))
                         return 0;
         }
 

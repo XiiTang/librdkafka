@@ -360,6 +360,9 @@ void rd_kafka_toppar_recordq_remove(rd_kafka_toppar_t *rktp) {
  * @locks rd_kafka_wrlock(rk) MUST be held: it serialises admissions.
  */
 rd_kafka_resp_err_t rd_kafka_partition_population_admit(rd_kafka_t *rk,
+                                                        const char *topic,
+                                                        int32_t partition,
+                                                        rd_bool_t growth,
                                                         int32_t cnt,
                                                         const char *what) {
         int32_t max  = rk->rk_conf.partition_population_max;
@@ -369,8 +372,10 @@ rd_kafka_resp_err_t rd_kafka_partition_population_admit(rd_kafka_t *rk,
                 return RD_KAFKA_RESP_ERR_NO_ERROR;
 
         if (max > 0 && (int64_t)held + cnt > max) {
-                rd_kafka_set_fatal_error0(
-                    rk, RD_DONT_LOCK, RD_KAFKA_RESP_ERR__PARTITION_POPULATION,
+                const rd_kafka_population_t demand = {
+                    held, cnt, partition, 0, growth, topic};
+                rd_kafka_set_population_fatal(
+                    rk, RD_KAFKA_RESP_ERR__PARTITION_POPULATION, &demand,
                     "%s needs %" PRId32 " partition handles with %" PRId32
                     " held: exceeds partition.population.max %" PRId32,
                     what, cnt, held, max);
@@ -919,8 +924,9 @@ rd_kafka_toppar_t *rd_kafka_toppar_desired_add(rd_kafka_topic_t *rkt,
                 rktp = rd_kafka_toppar_desired_get(rkt, partition);
 
         if (!rktp) {
-                if (rd_kafka_partition_population_admit(rkt->rkt_rk, 1,
-                                                        "Desired partition"))
+                if (rd_kafka_partition_population_admit(
+                        rkt->rkt_rk, rkt->rkt_topic->str, partition, rd_false,
+                        1, "Desired partition"))
                         return NULL;
                 rktp = rd_kafka_toppar_new(rkt, partition);
         }

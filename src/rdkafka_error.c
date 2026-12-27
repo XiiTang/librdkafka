@@ -39,8 +39,28 @@
 #include <stdarg.h>
 
 
+const rd_kafka_population_t *
+rd_kafka_error_population(const rd_kafka_error_t *error) {
+        return error ? error->population : NULL;
+}
+
+rd_kafka_population_t *
+rd_kafka_population_copy(const rd_kafka_population_t *src) {
+        rd_kafka_population_t *dst;
+        size_t size;
+        if (!src)
+                return NULL;
+        size = strlen(src->name) + 1;
+        dst = rd_malloc(sizeof(*dst) + size);
+        *dst = *src;
+        memcpy(dst + 1, src->name, size);
+        dst->name = (const char *)(dst + 1);
+        return dst;
+}
+
 void rd_kafka_error_destroy(rd_kafka_error_t *error) {
         if (error) {
+                rd_free(error->population);
                 rd_free(error->reply);
                 rd_free(error);
         }
@@ -63,6 +83,7 @@ rd_kafka_error_new_v(rd_kafka_resp_err_t code, const char *fmt, va_list ap) {
         }
 
         error                     = rd_malloc(sizeof(*error) + strsz);
+        error->population         = NULL;
         error->metadata_items     = 0;
         error->reply              = NULL;
         error->code               = code;
@@ -90,6 +111,7 @@ rd_kafka_error_t *rd_kafka_error_copy(const rd_kafka_error_t *src) {
 
         error                     = rd_malloc(sizeof(*error) + strsz);
         error->reply              = rd_kafka_broker_reply_copy(src->reply);
+        error->population = rd_kafka_population_copy(src->population);
         error->metadata_items     = src->metadata_items;
         error->code               = src->code;
         error->fatal              = src->fatal;

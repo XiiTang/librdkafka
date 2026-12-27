@@ -489,6 +489,7 @@ struct rd_kafka_s {
 
         /* First fatal error. */
         struct {
+                rd_kafka_population_t *population;
                 rd_atomic32_t err; /**< rd_kafka_resp_err_t */
                 rd_kafka_broker_reply_t *reply;
                 char *errstr;      /**< Protected by rk_lock */
@@ -1327,6 +1328,10 @@ rd_kafka_set_last_error(rd_kafka_resp_err_t err, int errnox) {
 int rd_kafka_set_fatal_error_reply(rd_kafka_t *, rd_dolock_t,
     rd_kafka_resp_err_t, const rd_kafka_broker_reply_t *, const char *, ...)
     RD_FORMAT(printf, 5, 6);
+rd_kafka_population_t *rd_kafka_population_copy(const rd_kafka_population_t *);
+int rd_kafka_set_population_fatal(rd_kafka_t *, rd_kafka_resp_err_t,
+                                  const rd_kafka_population_t *,
+                                  const char *, ...) RD_FORMAT(printf, 4, 5);
 int rd_kafka_set_fatal_error0(rd_kafka_t *rk,
                               rd_dolock_t do_lock,
                               rd_kafka_resp_err_t err,

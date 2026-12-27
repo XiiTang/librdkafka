@@ -1249,3 +1249,14 @@ Native 0000 request unit unittest_ListOffsets_timestamp checks v0, v1 zero,
 copying, an unanswered key and clearing. The Rust kafka_partial_offsets_survive_native_error
 and Server partition_refusals_reach_the_program tests cover the caller.
 Retire when upstream exposes this on the same partial-result path.
+
+## Boundless #3770 · first fatal population demand
+
+Our broker and partition admissions previously exposed no structured
+counts. Copy held, requested and target at the winning fatal selection
+under the existing client write lock. The snapshot follows the error
+copy, independent of later releases. There is no second counter read or
+change to the admission, first-fatal, purge, retry or termination rules.
+Tests in 0146 check broker and batched partition demand. Boundless Kafka
+failure::population reads this through rust-rdkafka. Retire with the
+population admission patch or equivalent upstream fatal details.

@@ -899,6 +899,7 @@ rd_kafka_fatal_error(rd_kafka_t *rk, char *errstr, size_t errstr_size) {
 static int rd_kafka_set_fatal_error_v(rd_kafka_t *rk,
                               rd_dolock_t do_lock,
                               rd_kafka_resp_err_t err,
+                              const rd_kafka_population_t *population,
                               const rd_kafka_broker_reply_t *reply,
                               const char *fmt, va_list ap) {
         char buf[512];
@@ -920,6 +921,7 @@ static int rd_kafka_set_fatal_error_v(rd_kafka_t *rk,
         rd_vsnprintf(buf, sizeof(buf), fmt, ap);
         rk->rk_fatal.errstr = rd_strdup(buf);
         rk->rk_fatal.reply = rd_kafka_broker_reply_copy(reply);
+        rk->rk_fatal.population = rd_kafka_population_copy(population);
 
         if (do_lock)
                 rd_kafka_wrunlock(rk);
@@ -972,12 +974,25 @@ static int rd_kafka_set_fatal_error_v(rd_kafka_t *rk,
         return 1;
 }
 
+/* Both admission sites already hold the client write lock. */
+int rd_kafka_set_population_fatal(rd_kafka_t *rk, rd_kafka_resp_err_t err,
+                                  const rd_kafka_population_t *population,
+                                  const char *fmt, ...) {
+        va_list ap;
+        int result;
+        va_start(ap, fmt);
+        result = rd_kafka_set_fatal_error_v(rk, RD_DONT_LOCK, err, population,
+                                            NULL, fmt, ap);
+        va_end(ap);
+        return result;
+}
+
 int rd_kafka_set_fatal_error0(rd_kafka_t *rk, rd_dolock_t do_lock,
                             rd_kafka_resp_err_t err, const char *fmt, ...) {
         va_list ap;
         int result;
         va_start(ap, fmt);
-        result = rd_kafka_set_fatal_error_v(rk, do_lock, err, NULL, fmt, ap);
+        result = rd_kafka_set_fatal_error_v(rk, do_lock, err, NULL, NULL, fmt, ap);
         va_end(ap);
         return result;
 }
@@ -988,7 +1003,7 @@ int rd_kafka_set_fatal_error_reply(rd_kafka_t *rk, rd_dolock_t do_lock,
         va_list ap;
         int result;
         va_start(ap, fmt);
-        result = rd_kafka_set_fatal_error_v(rk, do_lock, err, reply, fmt, ap);
+        result = rd_kafka_set_fatal_error_v(rk, do_lock, err, NULL, reply, fmt, ap);
         va_end(ap);
         return result;
 }
@@ -1009,6 +1024,7 @@ rd_kafka_error_t *rd_kafka_get_fatal_error(rd_kafka_t *rk) {
         rd_kafka_rdlock(rk);
         error = rd_kafka_error_new_fatal(err, "%s", rk->rk_fatal.errstr);
         error->reply = rd_kafka_broker_reply_copy(rk->rk_fatal.reply);
+        error->population = rd_kafka_population_copy(rk->rk_fatal.population);
         rd_kafka_rdunlock(rk);
 
         return error;
@@ -1146,6 +1162,7 @@ void rd_kafka_destroy_final(rd_kafka_t *rk) {
                 mtx_destroy(&rk->rk_curr_msgs.lock);
         }
 
+        rd_free(rk->rk_fatal.population);
         rd_free(rk->rk_fatal.reply);
         if (rk->rk_fatal.errstr) {
                 rd_free(rk->rk_fatal.errstr);

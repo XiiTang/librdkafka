@@ -5345,6 +5345,7 @@ rd_kafka_broker_t *rd_kafka_broker_internal(rd_kafka_t *rk) {
  * @locks rd_kafka_wrlock(rk) MUST be held.
  */
 static rd_bool_t rd_kafka_broker_population_admit(rd_kafka_t *rk,
+                                                  int32_t nodeid,
                                                   const char *name,
                                                   uint16_t port) {
         int cnt = rd_atomic32_get(&rk->rk_broker_population);
@@ -5355,12 +5356,11 @@ static rd_bool_t rd_kafka_broker_population_admit(rd_kafka_t *rk,
                 return rd_true;
         }
 
-        rd_kafka_set_fatal_error0(rk, RD_DONT_LOCK,
-                                  RD_KAFKA_RESP_ERR__BROKER_POPULATION,
-                                  "Adding broker %s:%" PRIu16
-                                  " exceeds broker.population.max %d",
-                                  name, port,
-                                  rk->rk_conf.broker_population_max);
+        const rd_kafka_population_t demand = {cnt, 1, nodeid, port, 0, name};
+        rd_kafka_set_population_fatal(
+            rk, RD_KAFKA_RESP_ERR__BROKER_POPULATION, &demand,
+            "Adding broker %s:%" PRIu16 " exceeds broker.population.max %d",
+            name, port, rk->rk_conf.broker_population_max);
         return rd_false;
 }
 
@@ -5389,7 +5389,7 @@ rd_kafka_broker_t *rd_kafka_broker_add(rd_kafka_t *rk,
 #endif
 
         if ((source == RD_KAFKA_CONFIGURED || source == RD_KAFKA_LEARNED) &&
-            !rd_kafka_broker_population_admit(rk, name, port))
+            !rd_kafka_broker_population_admit(rk, nodeid, name, port))
                 return NULL;
 
         rkb = rd_calloc(1, sizeof(*rkb));

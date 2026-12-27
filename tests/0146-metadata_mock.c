@@ -662,6 +662,15 @@ static void do_test_broker_population_max(int role, int max) {
                             rd_kafka_err2name(
                                 RD_KAFKA_RESP_ERR__BROKER_POPULATION),
                             rd_kafka_err2name(err));
+                {
+                        rd_kafka_error_t *fatal = rd_kafka_fatal_error_copy(rk);
+                        const rd_kafka_population_t *d =
+                            rd_kafka_error_population(fatal);
+                        TEST_ASSERT(d && d->held == max && d->requested == 1 &&
+                                        d->port && *d->name,
+                                    "first refused broker");
+                        rd_kafka_error_destroy(fatal);
+                }
                 /* A learned broker can still be added once the
                  * bootstrap broker it overlapped is decommissioned,
                  * within the limit. */
@@ -717,11 +726,24 @@ static void do_test_partition_population_max(int max) {
                 /* The fatal error fails the queued message. */
                 test_curr->ignore_dr_err = rd_true;
                 err = population_wait_fatal(rk, tmout_multip(5000));
+                TEST_ASSERT(rd_kafka_test_fatal_error(
+                                rk, RD_KAFKA_RESP_ERR__FAIL, "later failure") ==
+                                RD_KAFKA_RESP_ERR__PREV_IN_PROGRESS,
+                            "second fatal error replaced the first");
                 TEST_ASSERT(err == RD_KAFKA_RESP_ERR__PARTITION_POPULATION,
                             "expected fatal error %s, not %s",
                             rd_kafka_err2name(
                                 RD_KAFKA_RESP_ERR__PARTITION_POPULATION),
                             rd_kafka_err2name(err));
+                {
+                        rd_kafka_error_t *fatal = rd_kafka_fatal_error_copy(rk);
+                        const rd_kafka_population_t *d =
+                            rd_kafka_error_population(fatal);
+                        TEST_ASSERT(d && d->held == 1 && d->requested == 10 &&
+                                        d->growth && !strcmp(d->name, topic),
+                                    "UA plus ten new partitions");
+                        rd_kafka_error_destroy(fatal);
+                }
         }
 
         rd_kafka_destroy(rk);
