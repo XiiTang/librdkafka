@@ -232,9 +232,12 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
                                          rd_kafka_headers_t *hdrs,
                                          int64_t timestamp,
                                          rd_bool_t timestamp_exact,
+                                         rd_kafka_produce_size_t *refusal,
                                          rd_ts_t now) {
         rd_kafka_msg_t *rkm;
         size_t hdrs_size = 0;
+        size_t estimated;
+        size_t maximum = (size_t)rkt->rkt_rk->rk_conf.max_msg_size;
 
         if (unlikely(!payload))
                 len = 0;
@@ -243,9 +246,13 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
         if (hdrs)
                 hdrs_size = rd_kafka_headers_serialized_size(hdrs);
 
+        estimated = rd_kafka_msg_max_wire_size(keylen, len, hdrs_size);
         if (unlikely(len > INT32_MAX || keylen > INT32_MAX ||
-                     rd_kafka_msg_max_wire_size(keylen, len, hdrs_size) >
-                         (size_t)rkt->rkt_rk->rk_conf.max_msg_size)) {
+                     estimated > maximum)) {
+                if (refusal) {
+                        refusal->maximum  = maximum;
+                        refusal->observed = estimated;
+                }
                 *errp = RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE;
                 if (errnop)
                         *errnop = EMSGSIZE;
@@ -332,7 +339,7 @@ int rd_kafka_msg_new(rd_kafka_topic_t *rkt,
         /* Create message */
         rkm = rd_kafka_msg_new0(rkt, force_partition, msgflags, payload, len,
                                 key, keylen, msg_opaque, &err, &errnox, NULL, 0,
-                                rd_false, rd_clock());
+                                rd_false, NULL, rd_clock());
         if (unlikely(!rkm)) {
                 /* errno is already set by msg_new() */
                 rd_kafka_set_last_error(err, errnox);
@@ -389,6 +396,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
         rd_bool_t timestamp_exact    = rd_false;
+        rd_kafka_produce_size_t *refusal = NULL;
         size_t i;
 
         if (unlikely(rd_kafka_check_produce(rk, &error)))
@@ -436,6 +444,10 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
                 case RD_KAFKA_VTYPE_KEY:
                         rkm->rkm_key     = vu->u.mem.ptr;
                         rkm->rkm_key_len = vu->u.mem.size;
+                        break;
+
+                case RD_KAFKA_VTYPE_SIZE_REFUSAL:
+                        refusal = vu->u.ptr;
                         break;
 
                 case RD_KAFKA_VTYPE_OPAQUE:
@@ -507,7 +519,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
             rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
             rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len, rkm->rkm_opaque, &err,
             NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, timestamp_exact,
-            rd_clock());
+            refusal, rd_clock());
 
         if (unlikely(err)) {
                 error = rd_kafka_error_new(err, "Failed to produce message: %s",
@@ -580,6 +592,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
         rd_kafka_headers_t *app_hdrs = NULL; /* App-provided headers list */
         int existing                 = 0;
         rd_bool_t timestamp_exact    = rd_false;
+        rd_kafka_produce_size_t *refusal = NULL;
 
         if (unlikely((err = rd_kafka_check_produce(rk, NULL))))
                 return err;
@@ -622,6 +635,10 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                 case RD_KAFKA_VTYPE_KEY:
                         rkm->rkm_key     = va_arg(ap, void *);
                         rkm->rkm_key_len = va_arg(ap, size_t);
+                        break;
+
+                case RD_KAFKA_VTYPE_SIZE_REFUSAL:
+                        refusal = va_arg(ap, rd_kafka_produce_size_t *);
                         break;
 
                 case RD_KAFKA_VTYPE_OPAQUE:
@@ -686,7 +703,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                     rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
                     rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len,
                     rkm->rkm_opaque, &err, NULL, app_hdrs ? app_hdrs : hdrs,
-                    rkm->rkm_timestamp, timestamp_exact, rd_clock());
+                    rkm->rkm_timestamp, timestamp_exact, refusal, rd_clock());
 
         if (unlikely(err)) {
                 rd_kafka_topic_destroy0(rkt);
@@ -808,7 +825,7 @@ int rd_kafka_produce_batch(rd_kafka_topic_t *app_rkt,
                     msgflags, rkmessages[i].payload, rkmessages[i].len,
                     rkmessages[i].key, rkmessages[i].key_len,
                     rkmessages[i]._private, &rkmessages[i].err, NULL, NULL,
-                    utc_now, rd_false, now);
+                    utc_now, rd_false, NULL, now);
                 if (unlikely(!rkm)) {
                         if (rkmessages[i].err == RD_KAFKA_RESP_ERR__QUEUE_FULL)
                                 all_err = rkmessages[i].err;
@@ -2879,10 +2896,32 @@ static int unittest_msgq_many_retries(void) {
         RD_UT_PASS();
 }
 
+static int ut_local_produce_size(void) {
+        char value[1000] = {0};
+        rd_kafka_produce_size_t size = {0};
+        rd_kafka_conf_t *conf = rd_kafka_conf_new();
+        rd_kafka_resp_err_t err;
+        rd_kafka_t *rk;
+        rd_kafka_conf_set(conf, "message.max.bytes", "1000", NULL, 0);
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, NULL, 0);
+        RD_UT_ASSERT(rk, "failed to create producer");
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC("t"), RD_KAFKA_V_KEY("k", 1),
+            RD_KAFKA_V_VALUE(value, sizeof(value)), RD_KAFKA_V_HEADER("h", "v", 1),
+            RD_KAFKA_VTYPE_SIZE_REFUSAL, &size, RD_KAFKA_V_END);
+        RD_UT_ASSERT(err == RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE &&
+                         size.maximum == 1000 &&
+                         size.observed == 1005 + RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD,
+                     "missing local size estimate");
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
 int unittest_msg(void) {
         int fails              = 0;
         double insert_baseline = 0.0;
 
+        fails += ut_local_produce_size();
         fails += unittest_msgq_order("FIFO", 1, rd_kafka_msg_cmp_msgid);
         fails += unittest_retry_backoff_us();
         fails += unittest_retry_backoff_limits();

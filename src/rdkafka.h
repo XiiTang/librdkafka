@@ -1235,6 +1235,14 @@ RD_EXPORT void rd_kafka_topic_partition_list_sort(
  *
  */
 
+/** Optional output of producev/produceva. Zero-initialize before each call.
+ * Only a local size refusal writes the configured maximum and the estimated
+ * record size, both in bytes. The pointer is never retained. */
+typedef struct rd_kafka_produce_size_s {
+        size_t maximum;
+        size_t observed;
+} rd_kafka_produce_size_t;
+
 /**
  * @enum rd_kafka_vtype_t
  *
@@ -1260,6 +1268,7 @@ typedef enum rd_kafka_vtype_t {
                                    *   Message Header */
         RD_KAFKA_VTYPE_HEADERS,   /**< (rd_kafka_headers_t *) Headers list */
         RD_KAFKA_VTYPE_TIMESTAMP_EXACT, /**< (int64_t) UTC milliseconds, including zero */
+        RD_KAFKA_VTYPE_SIZE_REFUSAL, /**< (rd_kafka_produce_size_t *) or vu.u.ptr */
 } rd_kafka_vtype_t;
 
 

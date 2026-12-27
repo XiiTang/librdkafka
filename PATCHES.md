@@ -1312,3 +1312,14 @@ copied synonyms, so rust-rdkafka can read complete names and values.
 Keep null distinct from empty by the existing pointer. The admin unit
 ut_ConfigEntry_sizes checks copies, synonyms and the C string sentinel.
 Retire when upstream supplies equivalent counted accessors.
+
+## Boundless #3233 · local producer record size
+
+v2.16.0 rejects before enqueue in rd_kafka_msg_new0 with the same code
+the broker uses for a size refusal. Boundless needs the local estimate
+and maximum for the Program. Return them only at that comparison via an
+optional producev/produceva output. The caller owns the output through
+the call. The limit, returned code, queue accounting, accepted record
+ownership, retry, delivery and close remain unchanged. The msg unit
+ut_local_produce_size checks the key, payload, header and framing.
+Remove this extension if upstream returns equivalent per-call facts.
