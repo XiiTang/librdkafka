@@ -524,6 +524,12 @@ rd_kafka_event_broker_reply(const rd_kafka_event_t *event) {
         return rd_kafka_error_broker_reply(event->rko_error);
 }
 
+const rd_kafka_response_frame_t *
+rd_kafka_event_response_frame(const rd_kafka_event_t *event) {
+        return event->rko_type == RD_KAFKA_OP_ERR ? event->rko_u.err.frame
+                                                  : NULL;
+}
+
 uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
                                        uint64_t *maximum) {
         return rd_kafka_error_metadata_items(event->rko_error, maximum);

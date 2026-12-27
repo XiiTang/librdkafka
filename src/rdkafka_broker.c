@@ -548,6 +548,7 @@ void rd_kafka_broker_set_state(rd_kafka_broker_t *rkb, int state) {
  */
 static void rd_kafka_broker_set_error(rd_kafka_broker_t *rkb,
                                       const rd_kafka_broker_reply_t *reply,
+                                      const rd_kafka_response_frame_t *frame,
                                       int level,
                                       rd_kafka_resp_err_t err,
                                       const char *fmt,
@@ -683,7 +684,7 @@ static void rd_kafka_broker_set_error(rd_kafka_broker_t *rkb,
 
                 if (level <= LOG_ERR)
                         /* Send ERR op to application for processing. */
-                        rd_kafka_q_op_err_with_reply(rkb->rkb_rk->rk_rep, err, reply, "%s: %s",
+                        rd_kafka_q_op_err_with_reply(rkb->rkb_rk->rk_rep, err, reply, frame, "%s: %s",
                                           rkb->rkb_name, errstr);
         }
 }
@@ -703,6 +704,7 @@ static void rd_kafka_broker_fail_v(rd_kafka_broker_t *rkb,
                           int level,
                           rd_kafka_resp_err_t err,
                           const rd_kafka_broker_reply_t *reply,
+                          const rd_kafka_response_frame_t *frame,
                           const char *fmt, va_list ap) {
         rd_kafka_bufq_t tmpq_waitresp, tmpq;
         int old_state;
@@ -727,7 +729,7 @@ static void rd_kafka_broker_fail_v(rd_kafka_broker_t *rkb,
 
         rkb->rkb_reauth_in_progress = rd_false;
 
-        rd_kafka_broker_set_error(rkb, reply, level, err, fmt, ap);
+        rd_kafka_broker_set_error(rkb, reply, frame, level, err, fmt, ap);
 
         rd_kafka_broker_lock(rkb);
 
@@ -855,11 +857,21 @@ static void rd_kafka_broker_fail_v(rd_kafka_broker_t *rkb,
                     rkb->rkb_rk, NULL, rd_true /*force*/, "broker down");
 }
 
+static void rd_kafka_broker_fail_frame(rd_kafka_broker_t *rkb,
+                                       const rd_kafka_response_frame_t *frame,
+                                       const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        rd_kafka_broker_fail_v(rkb, LOG_ERR, RD_KAFKA_RESP_ERR__BAD_MSG,
+                               NULL, frame, fmt, ap);
+        va_end(ap);
+}
+
 void rd_kafka_broker_fail(rd_kafka_broker_t *rkb, int level,
                           rd_kafka_resp_err_t err, const char *fmt, ...) {
         va_list ap;
         va_start(ap, fmt);
-        rd_kafka_broker_fail_v(rkb, level, err, NULL, fmt, ap);
+        rd_kafka_broker_fail_v(rkb, level, err, NULL, NULL, fmt, ap);
         va_end(ap);
 }
 void rd_kafka_broker_fail_with_reply(rd_kafka_broker_t *rkb, int level,
@@ -868,7 +880,7 @@ void rd_kafka_broker_fail_with_reply(rd_kafka_broker_t *rkb, int level,
                           const char *fmt, ...) {
         va_list ap;
         va_start(ap, fmt);
-        rd_kafka_broker_fail_v(rkb, level, err, reply, fmt, ap);
+        rd_kafka_broker_fail_v(rkb, level, err, reply, NULL, fmt, ap);
         va_end(ap);
 }
 
@@ -2024,6 +2036,16 @@ rd_kafka_broker_controller(rd_kafka_t *rk, int state, rd_ts_t abs_timeout) {
 
 
 
+/* Broker thread only. Leave timing, blocking counts and ownership alone. */
+static rd_kafka_buf_t *rd_kafka_waitresp_peek(rd_kafka_broker_t *rkb,
+                                               int32_t corrid) {
+        rd_kafka_buf_t *req;
+        TAILQ_FOREACH(req, &rkb->rkb_waitresps.rkbq_bufs, rkbuf_link)
+                if (req->rkbuf_corrid == corrid)
+                        return req;
+        return NULL;
+}
+
 /**
  * Find a waitresp (rkbuf awaiting response) by the correlation id.
  */
@@ -2034,8 +2056,8 @@ static rd_kafka_buf_t *rd_kafka_waitresp_find(rd_kafka_broker_t *rkb,
 
         rd_kafka_assert(rkb->rkb_rk, thrd_is_current(rkb->rkb_thread));
 
-        TAILQ_FOREACH(rkbuf, &rkb->rkb_waitresps.rkbq_bufs, rkbuf_link)
-        if (rkbuf->rkbuf_corrid == corrid) {
+        rkbuf = rd_kafka_waitresp_peek(rkb, corrid);
+        if (rkbuf) {
                 /* Convert ts_sent to RTT */
                 rkbuf->rkbuf_ts_sent = now - rkbuf->rkbuf_ts_sent;
                 rd_avg_add(&rkb->rkb_avg_rtt, rkbuf->rkbuf_ts_sent);
@@ -2152,7 +2174,38 @@ err_parse:
 
 
 
+typedef enum {
+        RD_FRAME_MALFORMED,
+        RD_FRAME_FITS,
+        RD_FRAME_OVERSIZED
+} rd_frame_size_t;
+
+static rd_frame_size_t rd_kafka_frame_size(int32_t size, int32_t maximum) {
+        if (size < 4) /* CorrId */
+                return RD_FRAME_MALFORMED;
+        return size > maximum ? RD_FRAME_OVERSIZED : RD_FRAME_FITS;
+}
+
+static void rd_kafka_reject_frame(rd_kafka_broker_t *rkb,
+                                  const rd_kafka_buf_t *response,
+                                  const char *reason) {
+        rd_kafka_response_frame_t frame;
+        const rd_kafka_buf_t *req;
+        frame.size           = response->rkbuf_reshdr.Size;
+        frame.maximum        = rkb->rkb_rk->rk_conf.recv_max_msg_size;
+        frame.correlation_id = response->rkbuf_reshdr.CorrId;
+        frame.peer           = rkb->rkb_connected_peer;
+        rd_kafka_broker_lock(rkb);
+        frame.broker_id = rkb->rkb_nodeid;
+        rd_kafka_broker_unlock(rkb);
+        req = rd_kafka_waitresp_peek(rkb, frame.correlation_id);
+        frame.api_key     = req ? req->rkbuf_reqhdr.ApiKey : -1;
+        frame.api_version = req ? req->rkbuf_reqhdr.ApiVersion : -1;
+        rd_kafka_broker_fail_frame(rkb, &frame, "Receive failed: %s", reason);
+}
+
 int rd_kafka_recv(rd_kafka_broker_t *rkb) {
+        rd_frame_size_t frame_size;
         rd_kafka_buf_t *rkbuf;
         ssize_t r;
         /* errstr is not set by buf_read errors, so default it here. */
@@ -2225,9 +2278,10 @@ int rd_kafka_recv(rd_kafka_broker_t *rkb) {
                 rkbuf->rkbuf_totlen = rkbuf->rkbuf_reshdr.Size;
 
                 /* Make sure message size is within tolerable limits. */
-                if (rkbuf->rkbuf_totlen < 4 /*CorrId*/ ||
-                    rkbuf->rkbuf_totlen >
-                        (size_t)rkb->rkb_rk->rk_conf.recv_max_msg_size) {
+                frame_size = rd_kafka_frame_size(
+                    rkbuf->rkbuf_reshdr.Size,
+                    rkb->rkb_rk->rk_conf.recv_max_msg_size);
+                if (frame_size != RD_FRAME_FITS) {
                         rd_snprintf(errstr, sizeof(errstr),
                                     "Invalid response size %" PRId32
                                     " (0..%i): "
@@ -2236,6 +2290,10 @@ int rd_kafka_recv(rd_kafka_broker_t *rkb) {
                                     rkb->rkb_rk->rk_conf.recv_max_msg_size);
                         err = RD_KAFKA_RESP_ERR__BAD_MSG;
                         rd_atomic64_add(&rkb->rkb_c.rx_err, 1);
+                        if (frame_size == RD_FRAME_OVERSIZED) {
+                                rd_kafka_reject_frame(rkb, rkbuf, errstr);
+                                return -1;
+                        }
                         goto err;
                 }
 
@@ -2396,6 +2454,8 @@ static int rd_kafka_broker_connect(rd_kafka_broker_t *rkb) {
          * reset the address cache. */
         reset_cached_addr = (rkb->rkb_connect_epoch != rkb->rkb_nodename_epoch);
         rkb->rkb_connect_epoch = rkb->rkb_nodename_epoch;
+        rd_strlcpy(rkb->rkb_connected_peer, nodename,
+                   sizeof(rkb->rkb_connected_peer));
         /* Logical brokers might not have a hostname set, in which case
          * we should not try to connect. */
         if (*nodename)
@@ -7042,6 +7102,41 @@ static int rd_ut_nodename_to_hostname(void) {
         RD_UT_PASS();
 }
 
+static int rd_ut_response_frame(void) {
+        rd_kafka_broker_t *other = rd_calloc(1, sizeof(*other));
+        rd_kafka_broker_t *rkb = rd_calloc(1, sizeof(*rkb));
+        rd_kafka_buf_t *a = rd_kafka_buf_new(2, 8);
+        rd_kafka_buf_t *b = rd_kafka_buf_new(2, 8);
+        RD_UT_ASSERT(rd_kafka_frame_size(-1, 16) == RD_FRAME_MALFORMED &&
+                     rd_kafka_frame_size(3, 16) == RD_FRAME_MALFORMED &&
+                     rd_kafka_frame_size(4, 16) == RD_FRAME_FITS &&
+                     rd_kafka_frame_size(16, 16) == RD_FRAME_FITS &&
+                     rd_kafka_frame_size(17, 16) == RD_FRAME_OVERSIZED &&
+                     rd_kafka_frame_size(INT32_MAX, 16) == RD_FRAME_OVERSIZED,
+                     "Only oversized signed lengths carry a measurement");
+        rd_kafka_bufq_init(&other->rkb_waitresps);
+        rd_kafka_bufq_init(&rkb->rkb_waitresps);
+        a->rkbuf_corrid = 7;
+        b->rkbuf_corrid = 8;
+        a->rkbuf_reqhdr.ApiKey = b->rkbuf_reqhdr.ApiKey = RD_KAFKAP_Metadata;
+        rd_kafka_bufq_enq(&rkb->rkb_waitresps, a);
+        rd_kafka_bufq_enq(&rkb->rkb_waitresps, b);
+        RD_UT_ASSERT(!rd_kafka_waitresp_peek(other, 8),
+                     "Correlation id belongs to a different connection");
+        rd_free(other);
+        RD_UT_ASSERT(!rd_kafka_waitresp_peek(rkb, 9) &&
+                     rd_kafka_waitresp_peek(rkb, 8) == b &&
+                     rd_kafka_waitresp_peek(rkb, 7) == a &&
+                     rd_kafka_waitresp_peek(rkb, 8) == b,
+                     "Frame inspection consumed a request");
+        rd_kafka_bufq_deq(&rkb->rkb_waitresps, a);
+        rd_kafka_bufq_deq(&rkb->rkb_waitresps, b);
+        rd_kafka_buf_destroy(a);
+        rd_kafka_buf_destroy(b);
+        rd_free(rkb);
+        RD_UT_PASS();
+}
+
 /**
  * @name Unit tests
  * @{
@@ -7050,6 +7145,7 @@ static int rd_ut_nodename_to_hostname(void) {
 int unittest_broker(void) {
         int fails = 0;
 
+        fails += rd_ut_response_frame();
         fails += rd_ut_reconnect_backoff();
         fails += rd_ut_ApiVersion_at_least();
         fails += rd_ut_mk_nodename();

@@ -1260,3 +1260,12 @@ change to the admission, first-fatal, purge, retry or termination rules.
 Tests in 0146 check broker and batched partition demand. Boundless Kafka
 failure::population reads this through rust-rdkafka. Retire with the
 population admission patch or equivalent upstream fatal details.
+
+## Boundless #3771 · oversized response headers
+
+rd_kafka_event_response_frame borrows the header and connected peer from
+the original error event. Copy API coordinates only for a match in this
+broker's wait queue. The existing disconnect, suppression and retry rules
+still apply. The broker unit tests check signed sizes and non-consuming
+lookup. rust-rdkafka and Boundless test delivery with scripted peers.
+Remove when the same facts are available on upstream error events.

@@ -406,6 +406,7 @@ void rd_kafka_op_destroy(rd_kafka_op_t *rko) {
         case RD_KAFKA_OP_ERR:
         case RD_KAFKA_OP_CONSUMER_ERR:
                 RD_IF_FREE(rko->rko_u.err.errstr, rd_free);
+                RD_IF_FREE(rko->rko_u.err.frame, rd_free);
                 rd_kafka_msg_destroy(NULL, &rko->rko_u.err.rkm);
                 break;
 
@@ -628,6 +629,7 @@ void rd_kafka_op_destroy(rd_kafka_op_t *rko) {
 void rd_kafka_q_op_err_with_reply(rd_kafka_q_t *rkq,
                        rd_kafka_resp_err_t err,
                        const rd_kafka_broker_reply_t *reply,
+                       const rd_kafka_response_frame_t *frame,
                        const char *fmt,
                        ...) {
         va_list ap;
@@ -642,6 +644,14 @@ void rd_kafka_q_op_err_with_reply(rd_kafka_q_t *rkq,
         rko->rko_err          = err;
         rko->rko_broker_reply = rd_kafka_broker_reply_copy(reply);
         rko->rko_u.err.errstr = rd_strdup(buf);
+        if (frame) {
+                size_t len = strlen(frame->peer) + 1;
+                rd_kafka_response_frame_t *copy =
+                    rd_malloc(sizeof(*copy) + len);
+                *copy = *frame;
+                copy->peer = memcpy(copy + 1, frame->peer, len);
+                rko->rko_u.err.frame = copy;
+        }
 
         rd_kafka_q_enq(rkq, rko);
 }
@@ -654,7 +664,7 @@ void rd_kafka_q_op_err(rd_kafka_q_t *q, rd_kafka_resp_err_t err,
         va_start(ap, fmt);
         rd_vsnprintf(buf, sizeof(buf), fmt, ap);
         va_end(ap);
-        rd_kafka_q_op_err_with_reply(q, err, NULL, "%s", buf);
+        rd_kafka_q_op_err_with_reply(q, err, NULL, NULL, "%s", buf);
 }
 
 

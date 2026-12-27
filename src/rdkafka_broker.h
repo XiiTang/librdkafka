@@ -342,6 +342,8 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         /* These are all protected by rkb_lock */
         char rkb_name[RD_KAFKA_NODENAME_SIZE];     /* Displ name */
+        /* Broker thread only. Metadata can rename the next connection. */
+        char rkb_connected_peer[RD_KAFKA_NODENAME_SIZE];
         char rkb_nodename[RD_KAFKA_NODENAME_SIZE]; /* host:port*/
         uint16_t rkb_port;                         /* TCP port */
         char *rkb_origname;                        /* Original

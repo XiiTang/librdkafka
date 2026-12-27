@@ -407,6 +407,7 @@ struct rd_kafka_op_s {
                         int64_t offset;
                         char *errstr;
                         rd_kafka_msg_t rkm;
+                        rd_kafka_response_frame_t *frame;
                         rd_kafka_topic_t *rkt;
                         int fatal; /**< This was a ERR__FATAL error that has
                                     *   been translated to the fatal error
@@ -956,7 +957,7 @@ int rd_kafka_op_error_reply(rd_kafka_op_t *rko, rd_kafka_error_t *error);
                         rd_kafka_log(rk, LOG_ERR, "ERROR", __VA_ARGS__);       \
                         break;                                                 \
                 }                                                              \
-                rd_kafka_q_op_err_with_reply((rk)->rk_rep, err, reply, __VA_ARGS__);             \
+                rd_kafka_q_op_err_with_reply((rk)->rk_rep, err, reply, NULL, __VA_ARGS__);             \
         } while (0)
 #define rd_kafka_op_err(rk, err, ...) \
         rd_kafka_op_err_with_reply(rk, err, NULL, __VA_ARGS__)
@@ -969,8 +970,9 @@ void rd_kafka_q_op_err(rd_kafka_q_t *rkq,
 void rd_kafka_q_op_err_with_reply(rd_kafka_q_t *rkq,
                        rd_kafka_resp_err_t err,
                        const rd_kafka_broker_reply_t *reply,
+                       const rd_kafka_response_frame_t *frame,
                        const char *fmt,
-                       ...) RD_FORMAT(printf, 4, 5);
+                       ...) RD_FORMAT(printf, 5, 6);
 void rd_kafka_consumer_err(rd_kafka_q_t *rkq,
                            int32_t broker_id,
                            rd_kafka_resp_err_t err,

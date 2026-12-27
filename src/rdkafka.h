@@ -11972,6 +11972,18 @@ RD_EXPORT void rd_kafka_conf_set_runtime_sasl_cb(rd_kafka_conf_t *conf,
 RD_EXPORT const rd_kafka_broker_reply_t *
 rd_kafka_event_broker_reply(const rd_kafka_event_t *event);
 
+/** Rejected response header. Size includes the correlation id, excluding
+ * the size word. Unknown broker id and unmatched API coordinates are -1. */
+typedef struct rd_kafka_response_frame_s {
+        int32_t size, maximum, correlation_id, broker_id;
+        int16_t api_key, api_version;
+        const char *peer;
+} rd_kafka_response_frame_t;
+
+/** Borrowed until event destruction. NULL except on an oversized frame. */
+RD_EXPORT const rd_kafka_response_frame_t *
+rd_kafka_event_response_frame(const rd_kafka_event_t *event);
+
 /** Same measurement as rd_kafka_error_metadata_items for queued errors. */
 RD_EXPORT uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
                                                 uint64_t *maximum);
