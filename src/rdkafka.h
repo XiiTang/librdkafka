@@ -1051,6 +1051,12 @@ RD_EXPORT
 int32_t rd_kafka_topic_partition_get_leader_epoch(
     const rd_kafka_topic_partition_t *rktpar);
 
+/** @returns The ListOffsets reply timestamp in milliseconds, or -1 if
+ *           unavailable. The requested timestamp is never returned here. */
+RD_EXPORT
+int64_t rd_kafka_topic_partition_list_offsets_timestamp(
+    const rd_kafka_topic_partition_t *rktpar);
+
 /**
  * @brief A growable list of Topic+Partitions.
  *

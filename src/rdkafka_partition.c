@@ -3210,6 +3210,7 @@ rd_kafka_topic_partition_update(rd_kafka_topic_partition_t *dst,
                 rd_assert(dstpriv->rktp == srcpriv->rktp);
 
                 dstpriv->leader_epoch = srcpriv->leader_epoch;
+                dstpriv->list_offsets_timestamp = srcpriv->list_offsets_timestamp;
 
                 dstpriv->current_leader_epoch = srcpriv->current_leader_epoch;
 
@@ -3221,6 +3222,7 @@ rd_kafka_topic_partition_update(rd_kafka_topic_partition_t *dst,
                 dstpriv->reply = NULL;
                 /* No private object in source, reset the fields. */
                 dstpriv->leader_epoch         = -1;
+                dstpriv->list_offsets_timestamp = -1;
                 dstpriv->current_leader_epoch = -1;
                 dstpriv->topic_id             = RD_KAFKA_UUID_ZERO;
         }
@@ -3280,6 +3282,12 @@ rd_kafka_topic_partition_destroy0(rd_kafka_topic_partition_t *rktpar,
                 rd_free(rktpar);
 }
 
+
+int64_t rd_kafka_topic_partition_list_offsets_timestamp(
+    const rd_kafka_topic_partition_t *rktpar) {
+        const rd_kafka_topic_partition_private_t *priv = rktpar->_private;
+        return priv ? priv->list_offsets_timestamp : -1;
+}
 
 int32_t rd_kafka_topic_partition_get_leader_epoch(
     const rd_kafka_topic_partition_t *rktpar) {
@@ -4873,6 +4881,7 @@ void rd_kafka_topic_partition_list_update(
                 s_priv               = rd_kafka_topic_partition_get_private(s);
                 d_priv               = rd_kafka_topic_partition_get_private(d);
                 d_priv->leader_epoch = s_priv->leader_epoch;
+                d_priv->list_offsets_timestamp = s_priv->list_offsets_timestamp;
                 d_priv->current_leader_epoch = s_priv->current_leader_epoch;
                 d_priv->topic_id             = s_priv->topic_id;
                 rd_kafka_topic_partition_copy_broker_reply(d, s);
@@ -5463,6 +5472,7 @@ void rd_kafka_topic_partition_list_clear_replies(rd_kafka_topic_partition_list_t
                 if (priv) {
                         rd_free(priv->reply);
                         priv->reply = NULL;
+                        priv->list_offsets_timestamp = -1;
                 }
         }
 }

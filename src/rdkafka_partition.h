@@ -540,6 +540,7 @@ typedef struct rd_kafka_topic_partition_private_s {
         /** Topic id. */
         rd_kafka_Uuid_t topic_id;
         rd_kafka_broker_reply_t *reply;
+        int64_t list_offsets_timestamp; /**< Broker milliseconds, or -1. */
 } rd_kafka_topic_partition_private_t;
 
 
@@ -894,6 +895,7 @@ static RD_UNUSED RD_INLINE rd_kafka_topic_partition_private_t *
 rd_kafka_topic_partition_private_new() {
         rd_kafka_topic_partition_private_t *parpriv;
         parpriv                       = rd_calloc(1, sizeof(*parpriv));
+        parpriv->list_offsets_timestamp = -1;
         parpriv->leader_epoch         = -1;
         parpriv->current_leader_epoch = -1;
         return parpriv;

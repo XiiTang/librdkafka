@@ -773,6 +773,8 @@ rd_kafka_parse_ListOffsets(rd_kafka_buf_t *rkbuf,
                                     rktpar, LeaderEpoch);
                                 rd_kafka_topic_partition_set_broker_reply(
                                     rktpar, rkbuf->rkbuf_rkb, rkbuf, ErrorCode);
+                                rd_kafka_topic_partition_get_private(rktpar)
+                                    ->list_offsets_timestamp = Timestamp;
                         } else {
                                 rktpar = rd_kafka_topic_partition_new(
                                     topic_name, Partition);
@@ -7498,12 +7500,62 @@ static int unittest_handle_Produce_record_errors(void) {
         RD_UT_PASS();
 }
 
+static int unittest_ListOffsets_timestamp(void) {
+        int version;
+        for (version = 0; version <= 1; version++) {
+                rd_kafka_buf_t *reply = rd_kafka_buf_new(1, 128);
+                rd_kafka_topic_partition_list_t *rows =
+                    rd_kafka_topic_partition_list_new(1);
+                rd_kafka_topic_partition_list_t *copy, *input;
+                rd_kafka_topic_partition_t *matched, *missing;
+
+                reply->rkbuf_reqhdr.ApiVersion = version;
+                rd_kafka_buf_write_i32(reply, 1);
+                rd_kafka_buf_write_str(reply, "t", -1);
+                rd_kafka_buf_write_i32(reply, 1);
+                rd_kafka_buf_write_i32(reply, 1); /* partition */
+                rd_kafka_buf_write_i16(reply, 0);
+                if (version == 0)
+                        rd_kafka_buf_write_i32(reply, 1); /* offset count */
+                else
+                        rd_kafka_buf_write_i64(reply, 0); /* timestamp */
+                rd_kafka_buf_write_i64(reply, 42);
+                rd_slice_init_full(&reply->rkbuf_reader, &reply->rkbuf_buf);
+                RD_UT_ASSERT(!rd_kafka_parse_ListOffsets(reply, rows, NULL),
+                             "ListOffsets v%d", version);
+                rd_kafka_buf_destroy(reply);
+                copy = rd_kafka_topic_partition_list_copy(rows);
+                rd_kafka_topic_partition_list_destroy(rows);
+
+                input   = rd_kafka_topic_partition_list_new(2);
+                missing = rd_kafka_topic_partition_list_add(input, "t", 0);
+                matched = rd_kafka_topic_partition_list_add(input, "t", 1);
+                missing->offset = matched->offset = 123;
+                rd_kafka_topic_partition_list_update(input, copy);
+                rd_kafka_topic_partition_list_destroy(copy);
+                RD_UT_ASSERT(
+                    matched->offset == 42 &&
+                        rd_kafka_topic_partition_list_offsets_timestamp(
+                            matched) == (version ? 0 : -1) &&
+                        rd_kafka_topic_partition_list_offsets_timestamp(
+                            missing) == -1,
+                    "only the answered v1 row has a timestamp");
+                rd_kafka_topic_partition_list_clear_replies(input);
+                RD_UT_ASSERT(rd_kafka_topic_partition_list_offsets_timestamp(
+                                 matched) == -1,
+                             "a reused list must not retain the last answer");
+                rd_kafka_topic_partition_list_destroy(input);
+        }
+        RD_UT_PASS();
+}
+
 /**
  * @brief Request/response unit tests
  */
 int unittest_request(void) {
         int fails = 0;
 
+        fails += unittest_ListOffsets_timestamp();
         fails += unittest_idempotent_producer();
         fails += unittest_handle_Produce_record_errors();
         fails += unittest_handle_GetTelemetrySubscriptions();

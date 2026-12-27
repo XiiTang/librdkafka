@@ -1234,3 +1234,18 @@ unittest_sparse_metadata_refresh checks two snapshots of one topic,
 a duplicate, fresh and stale leader changes, rack ownership and all
 three lookups. Include the refresh in the same upstream report and
 retire this part once upstream preserves the invariant across refreshes.
+
+## Boundless #3817 · ListOffsets reply timestamps
+
+Upstream v2.16.0 returns the broker timestamp in the admin result info,
+but the list used by offsets_for_times drops it. Boundless needs the actual
+reply beside each matching offset, even when another partition failed.
+Keep the value on the private partition through list copies and keyed
+updates. Clear it with the previous replies before reusing a list. The
+getter returns -1 for an absent timestamp, including ListOffsets v0.
+There is no extra request or change to retry, timeout or error selection.
+
+Native 0000 request unit unittest_ListOffsets_timestamp checks v0, v1 zero,
+copying, an unanswered key and clearing. The Rust kafka_partial_offsets_survive_native_error
+and Server partition_refusals_reach_the_program tests cover the caller.
+Retire when upstream exposes this on the same partial-result path.
