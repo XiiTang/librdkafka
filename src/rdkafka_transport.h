@@ -64,6 +64,7 @@ rd_kafka_transport_t *rd_kafka_transport_new(rd_kafka_broker_t *rkb,
                                              char *errstr,
                                              size_t errstr_size);
 struct rd_kafka_broker_s;
+int rd_kafka_transport_runtime_connect(struct rd_kafka_broker_s *rkb, int s);
 rd_kafka_transport_t *rd_kafka_transport_connect(struct rd_kafka_broker_s *rkb,
                                                  const rd_sockaddr_inx_t *sinx,
                                                  char *errstr,

@@ -1269,3 +1269,6 @@ broker's wait queue. The existing disconnect, suppression and retry rules
 still apply. The broker unit tests check signed sizes and non-consuming
 lookup. rust-rdkafka and Boundless test delivery with scripted peers.
 Remove when the same facts are available on upstream error events.
+
+For supplied transport the saved peer is the runtime dial argument.
+rd_ut_frame_peer checks coordinator changes before and during handoff.

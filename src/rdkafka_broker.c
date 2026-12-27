@@ -2186,9 +2186,8 @@ static rd_frame_size_t rd_kafka_frame_size(int32_t size, int32_t maximum) {
         return size > maximum ? RD_FRAME_OVERSIZED : RD_FRAME_FITS;
 }
 
-static void rd_kafka_reject_frame(rd_kafka_broker_t *rkb,
-                                  const rd_kafka_buf_t *response,
-                                  const char *reason) {
+static rd_kafka_response_frame_t
+rd_kafka_frame_header(rd_kafka_broker_t *rkb, const rd_kafka_buf_t *response) {
         rd_kafka_response_frame_t frame;
         const rd_kafka_buf_t *req;
         frame.size           = response->rkbuf_reshdr.Size;
@@ -2201,6 +2200,13 @@ static void rd_kafka_reject_frame(rd_kafka_broker_t *rkb,
         req = rd_kafka_waitresp_peek(rkb, frame.correlation_id);
         frame.api_key     = req ? req->rkbuf_reqhdr.ApiKey : -1;
         frame.api_version = req ? req->rkbuf_reqhdr.ApiVersion : -1;
+        return frame;
+}
+
+static void rd_kafka_reject_frame(rd_kafka_broker_t *rkb,
+                                  const rd_kafka_buf_t *response,
+                                  const char *reason) {
+        rd_kafka_response_frame_t frame = rd_kafka_frame_header(rkb, response);
         rd_kafka_broker_fail_frame(rkb, &frame, "Receive failed: %s", reason);
 }
 
@@ -7102,6 +7108,42 @@ static int rd_ut_nodename_to_hostname(void) {
         RD_UT_PASS();
 }
 
+static int rd_ut_runtime_dial(int fd, const char *name, uint64_t id,
+                              void *opaque) {
+        rd_kafka_broker_t *rkb = opaque;
+        rd_kafka_broker_lock(rkb);
+        rd_strlcpy(rkb->rkb_nodename, "later:3", sizeof(rkb->rkb_nodename));
+        rd_kafka_broker_unlock(rkb);
+        return strcmp(name, "dial:2");
+}
+
+static int rd_ut_frame_peer(void) {
+        rd_kafka_broker_t *rkb = rd_calloc(1, sizeof(*rkb));
+        rd_kafka_t *rk = rd_calloc(1, sizeof(*rk));
+        rd_kafka_buf_t *response = rd_kafka_buf_new(2, 8);
+        rd_kafka_response_frame_t frame;
+        rkb->rkb_rk = rk;
+        rkb->rkb_source = RD_KAFKA_LOGICAL;
+        mtx_init(&rkb->rkb_lock, mtx_plain);
+        rd_kafka_bufq_init(&rkb->rkb_waitresps);
+        rk->rk_conf.runtime_connect_cb = rd_ut_runtime_dial;
+        rk->rk_conf.opaque = rkb;
+        rd_strlcpy(rkb->rkb_connected_peer, "resolved:1",
+                   sizeof(rkb->rkb_connected_peer));
+        rd_strlcpy(rkb->rkb_nodename, "dial:2", sizeof(rkb->rkb_nodename));
+        RD_UT_ASSERT(!rd_kafka_transport_runtime_connect(rkb, -1),
+                     "runtime did not dial the current coordinator");
+        frame = rd_kafka_frame_header(rkb, response);
+        RD_UT_ASSERT(!strcmp(frame.peer, "dial:2") &&
+                         !strcmp(rkb->rkb_nodename, "later:3"),
+                     "header lost the dial authority across coordinator changes");
+        rd_kafka_buf_destroy(response);
+        mtx_destroy(&rkb->rkb_lock);
+        rd_free(rkb);
+        rd_free(rk);
+        RD_UT_PASS();
+}
+
 static int rd_ut_response_frame(void) {
         rd_kafka_broker_t *other = rd_calloc(1, sizeof(*other));
         rd_kafka_broker_t *rkb = rd_calloc(1, sizeof(*rkb));
@@ -7145,6 +7187,7 @@ static int rd_ut_response_frame(void) {
 int unittest_broker(void) {
         int fails = 0;
 
+        fails += rd_ut_frame_peer();
         fails += rd_ut_response_frame();
         fails += rd_ut_reconnect_backoff();
         fails += rd_ut_ApiVersion_at_least();

@@ -1115,6 +1115,19 @@ rd_kafka_transport_t *rd_kafka_transport_new(rd_kafka_broker_t *rkb,
 }
 
 
+/* Broker thread only. A logical broker can change between resolution
+ * and socket creation. Keep exactly the authority given to the runtime.
+ * Never hold the broker lock across that potentially blocking dial. */
+int rd_kafka_transport_runtime_connect(rd_kafka_broker_t *rkb, int s) {
+        rd_kafka_broker_lock(rkb);
+        rd_strlcpy(rkb->rkb_connected_peer, rkb->rkb_nodename,
+                   sizeof(rkb->rkb_connected_peer));
+        rd_kafka_broker_unlock(rkb);
+        return rkb->rkb_rk->rk_conf.runtime_connect_cb(
+            s, rkb->rkb_connected_peer, rkb->rkb_runtime_id,
+            rkb->rkb_rk->rk_conf.opaque);
+}
+
 /**
  * Initiate asynchronous connection attempt.
  *
@@ -1154,18 +1167,7 @@ rd_kafka_transport_t *rd_kafka_transport_connect(rd_kafka_broker_t *rkb,
 
         /* Connect to broker */
         if (rkb->rkb_rk->rk_conf.runtime_connect_cb) {
-                /* The runtime callback performs the whole dial and may wait
-                 * for the caller's runtime: call it with no broker lock held,
-                 * passing a copy of the nodename, as the SASL client does.
-                 * Holding rkb_lock here stalls every broker scan (the PID
-                 * timer under rk's write lock, connect_any) for the dial. */
-                char *nodename;
-                rd_kafka_broker_lock(rkb);
-                rd_strdupa(&nodename, rkb->rkb_nodename);
-                rd_kafka_broker_unlock(rkb);
-                r = rkb->rkb_rk->rk_conf.runtime_connect_cb(
-                    s, nodename, rkb->rkb_runtime_id,
-                    rkb->rkb_rk->rk_conf.opaque);
+                r = rd_kafka_transport_runtime_connect(rkb, s);
         } else if (rkb->rkb_rk->rk_conf.connect_cb) {
                 rd_kafka_broker_lock(rkb); /* for rkb_nodename */
                 r = rkb->rkb_rk->rk_conf.connect_cb(
