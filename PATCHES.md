@@ -1220,3 +1220,17 @@ negative or absent IDs and stale epochs, and normal cache propagation.
 Native 0000 unittest_sparse_leader_update checks a hole, an in-range id
 at another slot and a large id. No retry or lifetime changes. Reassess at
 each release and drop when upstream matches by id. Report with the owner.
+
+The reliable-epoch refresh in rd_kafka_metadata_cache_topic_update_merge_partitions
+also compares by position in 2.16.0. Two sorted but incomplete replies
+can produce a mixed, unsorted array or duplicate a partition. Both the
+cache lookup and the leader change above need unique, sorted IDs. Keep
+the incoming ID set and count, retaining a newer cached epoch, leader
+and racks together only for that ID. A repeated ID in one reply has no
+unique pairing and leaves the previous entry alone. Keep the upstream
+choice for unknown epochs, topic replacement and unreliable epochs.
+No change to retry, timeout, cancellation or shutdown. Native 0000
+unittest_sparse_metadata_refresh checks two snapshots of one topic,
+a duplicate, fresh and stale leader changes, rack ownership and all
+three lookups. Include the refresh in the same upstream report and
+retire this part once upstream preserves the invariant across refreshes.

@@ -480,18 +480,24 @@ void rd_kafka_metadata_cache_expiry_start(rd_kafka_t *rk) {
                                      rd_kafka_metadata_cache_evict_tmr_cb, rk);
 }
 
-#define rd_kafka_metadata_cache_topic_update_replace_partition(                \
-    current_partition, new_partition, current_partition_cnt,                   \
-    new_partition_cnt, partition)                                              \
-        ((partition) < (current_partition_cnt) &&                              \
-                 (partition) >= (new_partition_cnt)                            \
-             ? rd_false                                                        \
-         : (partition) < (new_partition_cnt) &&                                \
-                 (partition) >= (current_partition_cnt)                        \
-             ? rd_true                                                         \
-             : (new_partition).leader_epoch == -1 ||                           \
-                   (new_partition).leader_epoch >=                             \
-                       (current_partition.leader_epoch));
+/* Walk the two sorted snapshots in lockstep. A missing id has no
+ * previous epoch, even if another partition occupies the same slot.
+ * Use the same choice for rack sizing and for both arrays of the copy. */
+static rd_bool_t rd_kafka_metadata_cache_keep_partition(
+    const struct rd_kafka_metadata_cache_entry *current,
+    int *pos,
+    int32_t id,
+    int32_t epoch) {
+        const rd_kafka_metadata_topic_t *old = &current->rkmce_mtopic;
+
+        while (*pos < old->partition_cnt && old->partitions[*pos].id < id)
+                (*pos)++;
+
+        return *pos < old->partition_cnt && old->partitions[*pos].id == id &&
+               epoch != -1 &&
+               current->rkmce_metadata_internal_topic.partitions[*pos]
+                       .leader_epoch > epoch;
+}
 
 
 static struct rd_kafka_metadata_cache_entry *
@@ -504,7 +510,8 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
     rd_bool_t has_reliable_epochs) {
         rd_tmpabuf_t tbuf;
         struct rd_kafka_metadata_cache_entry *rkmce;
-        size_t i, current_partition_cnt, new_partition_cnt, partition_cnt;
+        size_t i, partition_cnt;
+        int pos = 0;
 
         if (!has_reliable_epochs || !rkmce_current ||
             /* Different topic ids */
@@ -515,9 +522,9 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
                                                          include_racks);
         }
 
-        current_partition_cnt = rkmce_current->rkmce_mtopic.partition_cnt;
-        new_partition_cnt     = mdt->partition_cnt;
-        partition_cnt = RD_MAX(current_partition_cnt, new_partition_cnt);
+        /* The cache exposes exactly the incoming snapshot's count.
+         * Do not accumulate absent ids across incomplete responses. */
+        partition_cnt = mdt->partition_cnt;
 
         rd_tmpabuf_new(&tbuf, sizeof(*rkmce), rd_true /*assert on fail*/);
         rd_tmpabuf_add_alloc(&tbuf, sizeof(*rkmce));
@@ -528,18 +535,14 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
         for (i = 0; include_racks && i < partition_cnt; i++) {
                 size_t j;
                 rd_kafka_metadata_partition_internal_t *partition_internal;
-                rd_bool_t replace_partition =
-                    rd_kafka_metadata_cache_topic_update_replace_partition(
-                        rkmce_current->rkmce_metadata_internal_topic
-                            .partitions[i],
-                        mdti->partitions[i], current_partition_cnt,
-                        new_partition_cnt, i);
-
-                partition_internal =
-                    replace_partition
-                        ? &mdti->partitions[i]
-                        : &rkmce_current->rkmce_metadata_internal_topic
-                               .partitions[i];
+                if (rd_kafka_metadata_cache_keep_partition(
+                        rkmce_current, &pos, mdt->partitions[i].id,
+                        mdti->partitions[i].leader_epoch))
+                        partition_internal =
+                            &rkmce_current->rkmce_metadata_internal_topic
+                                 .partitions[pos];
+                else
+                        partition_internal = &mdti->partitions[i];
                 rd_tmpabuf_add_alloc(&tbuf, partition_internal->racks_cnt *
                                                 sizeof(char *));
                 for (j = 0; j < partition_internal->racks_cnt; j++) {
@@ -570,25 +573,21 @@ rd_kafka_metadata_cache_topic_update_merge_partitions(
         rkmce->rkmce_metadata_internal_topic.partitions =
             rd_tmpabuf_alloc(&tbuf, partition_cnt * sizeof(*mdti->partitions));
 
+        pos = 0;
         for (i = 0; i < partition_cnt; i++) {
                 struct rd_kafka_metadata_partition *partition;
                 rd_kafka_metadata_partition_internal_t *partition_internal;
 
-                rd_bool_t replace_partition =
-                    rd_kafka_metadata_cache_topic_update_replace_partition(
-                        rkmce_current->rkmce_metadata_internal_topic
-                            .partitions[i],
-                        mdti->partitions[i], current_partition_cnt,
-                        new_partition_cnt, i);
-
-                if (replace_partition) {
-                        partition          = &mdt->partitions[i];
-                        partition_internal = &mdti->partitions[i];
-                } else {
-                        partition = &rkmce_current->rkmce_mtopic.partitions[i];
+                if (rd_kafka_metadata_cache_keep_partition(
+                        rkmce_current, &pos, mdt->partitions[i].id,
+                        mdti->partitions[i].leader_epoch)) {
+                        partition = &rkmce_current->rkmce_mtopic.partitions[pos];
                         partition_internal =
                             &rkmce_current->rkmce_metadata_internal_topic
-                                 .partitions[i];
+                                 .partitions[pos];
+                } else {
+                        partition          = &mdt->partitions[i];
+                        partition_internal = &mdti->partitions[i];
                 }
 
                 rkmce->rkmce_mtopic.partitions[i] = *partition;
@@ -981,6 +980,13 @@ int rd_kafka_metadata_cache_topic_update_full(
         rd_ts_t now        = rd_clock();
         rd_ts_t ts_expires = now + (rk->rk_conf.metadata_max_age_ms * 1000);
         int changed        = 0;
+        int i;
+
+        /* Metadata parsing sorts both arrays by id. Duplicate ids have
+         * no unique pairing. Leave the previous cache entry intact. */
+        for (i = 1; i < mdt->partition_cnt; i++)
+                if (mdt->partitions[i - 1].id >= mdt->partitions[i].id)
+                        return 0;
 
         if (likely(mdt->topic != NULL)) {
                 struct rd_kafka_metadata_cache_entry *rkmce,
@@ -2128,9 +2134,94 @@ static int unittest_sparse_leader_update(void) {
         RD_UT_PASS();
 }
 
+/* A second incomplete Metadata response changes the set of ids.
+ * Comparing epochs by position would cache [2,1,2] instead of [2,3,4]. */
+static int unittest_sparse_metadata_refresh(void) {
+        rd_kafka_t *rk = ut_interest_client(rd_false);
+        rd_kafka_metadata_partition_t rows[] = {
+            {.id = 0, .leader = 1}, {.id = 1, .leader = 1},
+            {.id = 2, .leader = 2}};
+        rd_kafka_metadata_partition_internal_t epochs[] = {
+            {.id = 0, .leader_epoch = 1}, {.id = 1, .leader_epoch = 10},
+            {.id = 2, .leader_epoch = 10}};
+        rd_kafka_metadata_topic_t topic = {
+            .topic = "refresh", .partition_cnt = 3, .partitions = rows};
+        rd_kafka_metadata_topic_internal_t internal = {.partitions = epochs};
+        rd_kafka_metadata_broker_t broker = {
+            .id = 4, .host = "127.0.0.1", .port = 1};
+        rd_kafka_metadata_internal_t update = RD_ZERO_INIT;
+        const rd_kafka_metadata_topic_t *cached;
+        const rd_kafka_metadata_partition_t *row;
+        const rd_kafka_metadata_partition_internal_t *epoch;
+        const int leaders[] = {2, 4, 3};
+        const int expected_epochs[] = {10, 2, 1};
+        char *racks[] = {"retained"};
+        rd_bool_t correct = rd_true;
+        int duplicate_changed;
+        int i;
+
+        RD_UT_BEGIN();
+        RD_UT_ASSERT(rk, "client");
+        internal.topic_id = rd_kafka_Uuid_random();
+        rows[2].replica_cnt = 1;
+        epochs[2].racks = racks;
+        epochs[2].racks_cnt = 1;
+        rd_kafka_wrlock(rk);
+        rd_kafka_metadata_cache_topic_update(rk, &topic, &internal, rd_false,
+                                             rd_true, rd_true);
+        for (i = 0; i < 3; i++) {
+                rows[i].id = epochs[i].id = i + 2;
+                rows[i].leader            = 3;
+                rows[i].replica_cnt       = 0;
+                epochs[i].racks           = NULL;
+                epochs[i].racks_cnt       = 0;
+                epochs[i].leader_epoch    = i == 0 ? 9 : 1;
+        }
+        rd_kafka_metadata_cache_topic_update(rk, &topic, &internal, rd_false,
+                                             rd_true, rd_true);
+        /* A duplicate in a later reply cannot replace this snapshot. */
+        rows[2].id = epochs[2].id = 3;
+        duplicate_changed = rd_kafka_metadata_cache_topic_update(
+            rk, &topic, &internal, rd_false, rd_true, rd_true);
+        rd_kafka_wrunlock(rk);
+
+        /* Stale change for 2, fresh change for 3, no change for 4. */
+        topic.partition_cnt = 2;
+        rows[0].leader = rows[1].leader = 4;
+        epochs[1].leader_epoch = 2;
+        update.metadata.broker_cnt = 1;
+        update.metadata.brokers    = &broker;
+        update.metadata.topic_cnt  = 1;
+        update.metadata.topics     = &topic;
+        update.topics              = &internal;
+        rd_kafka_metadata_update_op(rk, &update);
+
+        rd_kafka_rdlock(rk);
+        for (i = 0; i < 3; i++) {
+                int id = i + 2;
+                correct = correct &&
+                    rd_kafka_metadata_cache_topic_partition_get(
+                        rk, &cached, &row, &epoch, topic.topic, id, 1) == 1 &&
+                    cached->partition_cnt == 3 &&
+                    row == &cached->partitions[i] && row->id == id &&
+                    epoch->id == id &&
+                    row->leader == leaders[i] &&
+                    epoch->leader_epoch == expected_epochs[i] &&
+                    (i == 0 ? epoch->racks_cnt == 1 &&
+                                  !strcmp(epoch->racks[0], "retained")
+                            : epoch->racks_cnt == 0);
+        }
+        rd_kafka_rdunlock(rk);
+        rd_kafka_destroy(rk);
+        RD_UT_ASSERT(correct, "refresh must compare epochs only for equal ids");
+        RD_UT_ASSERT(!duplicate_changed, "duplicate IDs replaced the cache");
+        RD_UT_PASS();
+}
+
 int unittest_metadata_cache(void) {
         int fails = 0;
         fails += unittest_sparse_leader_update();
+        fails += unittest_sparse_metadata_refresh();
         fails += unittest_assignment_interest();
         fails += unittest_metadata_cache_interest_disabled();
         fails += unittest_metadata_cache_interest_retention();
