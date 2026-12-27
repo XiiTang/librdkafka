@@ -9067,6 +9067,13 @@ rd_kafka_ConfigEntry_name(const rd_kafka_ConfigEntry_t *entry);
 RD_EXPORT const char *
 rd_kafka_ConfigEntry_value(const rd_kafka_ConfigEntry_t *entry);
 
+/** Byte lengths excluding the trailing terminator. Use the value pointer
+ * to distinguish a NULL value from a present zero-length string. */
+RD_EXPORT size_t
+rd_kafka_ConfigEntry_name_size(const rd_kafka_ConfigEntry_t *entry);
+RD_EXPORT size_t
+rd_kafka_ConfigEntry_value_size(const rd_kafka_ConfigEntry_t *entry);
+
 /**
  * @returns the config source.
  */

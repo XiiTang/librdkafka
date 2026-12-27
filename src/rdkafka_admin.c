@@ -2862,6 +2862,18 @@ const char *rd_kafka_ConfigEntry_value(const rd_kafka_ConfigEntry_t *entry) {
         return entry->kv->value;
 }
 
+size_t rd_kafka_ConfigEntry_name_size(const rd_kafka_ConfigEntry_t *entry) {
+        return entry->name_len == (size_t)-1 ? strlen(entry->kv->name)
+                                             : entry->name_len;
+}
+
+size_t rd_kafka_ConfigEntry_value_size(const rd_kafka_ConfigEntry_t *entry) {
+        if (!entry->kv->value)
+                return 0;
+        return entry->value_len == (size_t)-1 ? strlen(entry->kv->value)
+                                              : entry->value_len;
+}
+
 rd_kafka_ConfigSource_t
 rd_kafka_ConfigEntry_source(const rd_kafka_ConfigEntry_t *entry) {
         return entry->a.source;
@@ -10332,9 +10344,41 @@ static int ut_ConfigResource_names(void) {
         return fails;
 }
 
+static int ut_ConfigEntry_sizes(void) {
+        size_t count;
+        const rd_kafka_ConfigEntry_t **synonyms;
+        rd_kafka_ConfigEntry_t *entry =
+            rd_kafka_ConfigEntry_new0("a\0b", 3, "east\0one", 8);
+        rd_kafka_ConfigEntry_t *copy;
+        rd_list_add(&entry->synonyms,
+                    rd_kafka_ConfigEntry_new0("s\0n", 3, "\0v", 2));
+        copy = rd_kafka_ConfigEntry_copy(entry);
+        rd_kafka_ConfigEntry_destroy(entry);
+        RD_UT_ASSERT(rd_kafka_ConfigEntry_name_size(copy) == 3 &&
+                         !memcmp(rd_kafka_ConfigEntry_name(copy), "a\0b", 3) &&
+                         rd_kafka_ConfigEntry_value_size(copy) == 8 &&
+                         !memcmp(rd_kafka_ConfigEntry_value(copy), "east\0one", 8),
+                     "configuration bytes lost");
+        synonyms = rd_kafka_ConfigEntry_synonyms(copy, &count);
+        RD_UT_ASSERT(count == 1 &&
+                         rd_kafka_ConfigEntry_name_size(synonyms[0]) == 3 &&
+                         rd_kafka_ConfigEntry_value_size(synonyms[0]) == 2 &&
+                         !memcmp(rd_kafka_ConfigEntry_value(synonyms[0]), "\0v", 2),
+                     "synonym bytes lost");
+        rd_kafka_ConfigEntry_destroy(copy);
+        entry = rd_kafka_ConfigEntry_new0("key", -1, NULL, -1);
+        RD_UT_ASSERT(rd_kafka_ConfigEntry_name_size(entry) == 3 &&
+                         !rd_kafka_ConfigEntry_value(entry) &&
+                         !rd_kafka_ConfigEntry_value_size(entry),
+                     "invalid C string or null length");
+        rd_kafka_ConfigEntry_destroy(entry);
+        RD_UT_PASS();
+}
+
 int unittest_admin(void) {
         int fails = 0;
         fails += ut_ConfigResource_names();
+        fails += ut_ConfigEntry_sizes();
         fails += ut_ListConsumerGroups_response_merge();
         return fails;
 }

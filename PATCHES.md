@@ -1302,3 +1302,13 @@ ut_legacy_produce_retry builds a fitting magic 2 batch, times it out and
 downgrades to magic 1. Its final header lies beyond the legacy byte cut.
 Only a refused span bypasses wire size checks. The consistency check
 for incomplete retries stays in place.
+
+## Boundless #2226 · counted DescribeConfigs entries
+
+v2.16.0 returns only terminated pointers. Reading those as C strings
+silently loses data after a NUL. See confluentinc/librdkafka#5718 for
+values. Expose both byte lengths already kept for writes, including on
+copied synonyms, so rust-rdkafka can read complete names and values.
+Keep null distinct from empty by the existing pointer. The admin unit
+ut_ConfigEntry_sizes checks copies, synonyms and the C string sentinel.
+Retire when upstream supplies equivalent counted accessors.
