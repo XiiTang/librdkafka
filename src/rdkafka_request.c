@@ -7185,6 +7185,8 @@ static int ut_legacy_produce_retry(void) {
                                                          &size);
         RD_UT_ASSERT(request && !rd_kafka_msgq_len(q) && size < 1000000,
                      "modern batch did not fit");
+        /* Simulate a timeout after transmission, not a local queue timeout. */
+        request->rkbuf_flags |= RD_KAFKA_OP_F_SENT;
         rd_kafka_msgbatch_handle_Produce_result(
             rkb, &request->rkbuf_batch, RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT,
             &result, request);
@@ -7193,6 +7195,9 @@ static int ut_legacy_produce_retry(void) {
         rd_kafka_msgq_move(q, &rktp->rktp_msgq);
         rd_kafka_toppar_unlock(rktp);
         RD_UT_ASSERT(rd_kafka_msgq_len(q) == 100, "missing retry");
+        RD_UT_ASSERT(rd_kafka_msgq_first(q)->rkm_status ==
+                         RD_KAFKA_MSG_STATUS_POSSIBLY_PERSISTED,
+                     "first attempt was not marked in flight");
         TAILQ_FOREACH(rkm, &q->rkmq_msgs, rkm_link)
                 rkm->rkm_u.producer.ts_backoff = 0;
 
