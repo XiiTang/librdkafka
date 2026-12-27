@@ -35,6 +35,10 @@
 void rd_kafka_buf_destroy_final(rd_kafka_buf_t *rkbuf) {
 
         switch (rkbuf->rkbuf_reqhdr.ApiKey) {
+        case RD_KAFKAP_ListOffsets:
+                RD_IF_FREE(rkbuf->rkbuf_u.ListOffsets.refused,
+                           rd_kafka_topic_partition_list_destroy);
+                break;
         case RD_KAFKAP_Metadata:
                 if (rkbuf->rkbuf_u.Metadata.topics)
                         rd_list_destroy(rkbuf->rkbuf_u.Metadata.topics);

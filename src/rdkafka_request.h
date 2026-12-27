@@ -214,7 +214,8 @@ void rd_kafka_ListOffsetsRequest(rd_kafka_broker_t *rkb,
                                  rd_kafka_replyq_t replyq,
                                  rd_kafka_resp_cb_t *resp_cb,
                                  int timeout_ms,
-                                 void *opaque);
+                                 void *opaque,
+                                 rd_bool_t check_version);
 
 rd_kafka_resp_err_t
 rd_kafka_ListOffsetsRequest_admin(rd_kafka_broker_t *rkb,

@@ -402,6 +402,9 @@ struct rd_kafka_buf_s { /* rd_kafka_buf_t */
                         size_t exceeded_items;
                 } Metadata;
                 struct {
+                        rd_kafka_topic_partition_list_t *refused;
+                } ListOffsets;
+                struct {
                         rd_kafka_msgbatch_t batch; /**< MessageSet/batch */
                 } Produce;
                 struct {

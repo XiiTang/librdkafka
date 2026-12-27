@@ -5842,12 +5842,12 @@ rd_kafka_resp_err_t rd_kafka_query_watermark_offsets0(rd_kafka_t *rk,
         rktpar->offset = RD_KAFKA_OFFSET_BEGINNING;
         rd_kafka_ListOffsetsRequest(
             leader->rkb, partitions, RD_KAFKA_REPLYQ(rkq, 0),
-            rd_kafka_query_wmark_offsets_resp_cb, timeout_ms, &state);
+            rd_kafka_query_wmark_offsets_resp_cb, timeout_ms, &state, rd_false);
 
         rktpar->offset = RD_KAFKA_OFFSET_END;
         rd_kafka_ListOffsetsRequest(
             leader->rkb, partitions, RD_KAFKA_REPLYQ(rkq, 0),
-            rd_kafka_query_wmark_offsets_resp_cb, timeout_ms, &state);
+            rd_kafka_query_wmark_offsets_resp_cb, timeout_ms, &state, rd_false);
 
         rd_kafka_topic_partition_list_destroy(partitions);
         rd_list_destroy(&leaders);
@@ -5951,6 +5951,12 @@ static void rd_kafka_get_offsets_for_times_resp_cb(rd_kafka_t *rk,
         parsed = rd_kafka_topic_partition_list_new(0);
         err = rd_kafka_handle_ListOffsets(rk, rkb, err, rkbuf, request,
                                           parsed, &actions);
+        if (err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE &&
+            request->rkbuf_u.ListOffsets.refused) {
+                rd_kafka_topic_partition_list_destroy(parsed);
+                parsed = request->rkbuf_u.ListOffsets.refused;
+                request->rkbuf_u.ListOffsets.refused = NULL;
+        }
         if (err == RD_KAFKA_RESP_ERR__IN_PROGRESS) {
                 rd_kafka_topic_partition_list_destroy(parsed);
                 return; /* Retrying */
@@ -6035,7 +6041,7 @@ rd_kafka_offsets_for_times0(rd_kafka_t *rk,
                 state.wait_reply++;
                 rd_kafka_ListOffsetsRequest(
                     leader->rkb, leader->partitions, RD_KAFKA_REPLYQ(rkq, 0),
-                    rd_kafka_get_offsets_for_times_resp_cb, timeout_ms, &state);
+                    rd_kafka_get_offsets_for_times_resp_cb, timeout_ms, &state, errorp != NULL);
         }
 
         rd_list_destroy(&leaders);

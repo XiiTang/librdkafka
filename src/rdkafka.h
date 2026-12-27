@@ -1065,6 +1065,23 @@ RD_EXPORT
 int32_t rd_kafka_topic_partition_get_leader_epoch(
     const rd_kafka_topic_partition_t *rktpar);
 
+/** Version check for one leader request rejected before transmission.
+ *  required_version applies to the whole request, selector to this row.
+ *  available_version is the highest common version, or -1 for none. */
+typedef struct rd_kafka_list_offsets_refusal_s {
+        int64_t selector;
+        int32_t broker_id;
+        int16_t required_version;
+        int16_t available_version;
+        int read_committed;
+} rd_kafka_list_offsets_refusal_t;
+
+/** Borrowed from the row, NULL unless rejected during negotiation. */
+RD_EXPORT
+const rd_kafka_list_offsets_refusal_t *
+rd_kafka_topic_partition_list_offsets_refusal(
+    const rd_kafka_topic_partition_t *rktpar);
+
 /** @returns The ListOffsets reply timestamp in milliseconds, or -1 if
  *           unavailable. The requested timestamp is never returned here. */
 RD_EXPORT

@@ -541,6 +541,8 @@ typedef struct rd_kafka_topic_partition_private_s {
         rd_kafka_Uuid_t topic_id;
         rd_kafka_broker_reply_t *reply;
         int64_t list_offsets_timestamp; /**< Broker milliseconds, or -1. */
+        rd_kafka_list_offsets_refusal_t refusal;
+        rd_bool_t has_refusal;
 } rd_kafka_topic_partition_private_t;
 
 

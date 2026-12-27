@@ -171,7 +171,7 @@ static void rd_kafka_toppar_consumer_lag_req(rd_kafka_toppar_t *rktp) {
                                     RD_KAFKA_REPLYQ(rktp->rktp_ops, 0),
                                     rd_kafka_toppar_lag_handle_Offset,
                                     -1, /* don't set an absolute timeout */
-                                    rd_kafka_toppar_keep(rktp));
+                                    rd_kafka_toppar_keep(rktp), rd_false);
 
         rd_kafka_toppar_unlock(rktp);
 
@@ -2015,7 +2015,7 @@ void rd_kafka_toppar_offset_request(rd_kafka_toppar_t *rktp,
                     RD_KAFKA_REPLYQ(rktp->rktp_ops, rktp->rktp_op_version),
                     rd_kafka_toppar_handle_Offset,
                     -1, /* don't set an absolute timeout */
-                    rktp);
+                    rktp, rd_false);
 
                 rd_kafka_topic_partition_list_destroy(offsets);
         }
@@ -3217,6 +3217,8 @@ rd_kafka_topic_partition_update(rd_kafka_topic_partition_t *dst,
 
                 dstpriv->leader_epoch = srcpriv->leader_epoch;
                 dstpriv->list_offsets_timestamp = srcpriv->list_offsets_timestamp;
+                dstpriv->has_refusal = srcpriv->has_refusal;
+                dstpriv->refusal = srcpriv->refusal;
 
                 dstpriv->current_leader_epoch = srcpriv->current_leader_epoch;
 
@@ -3229,6 +3231,7 @@ rd_kafka_topic_partition_update(rd_kafka_topic_partition_t *dst,
                 /* No private object in source, reset the fields. */
                 dstpriv->leader_epoch         = -1;
                 dstpriv->list_offsets_timestamp = -1;
+                dstpriv->has_refusal = rd_false;
                 dstpriv->current_leader_epoch = -1;
                 dstpriv->topic_id             = RD_KAFKA_UUID_ZERO;
         }
@@ -3288,6 +3291,13 @@ rd_kafka_topic_partition_destroy0(rd_kafka_topic_partition_t *rktpar,
                 rd_free(rktpar);
 }
 
+
+const rd_kafka_list_offsets_refusal_t *
+rd_kafka_topic_partition_list_offsets_refusal(
+    const rd_kafka_topic_partition_t *rktpar) {
+        const rd_kafka_topic_partition_private_t *priv = rktpar->_private;
+        return priv && priv->has_refusal ? &priv->refusal : NULL;
+}
 
 int64_t rd_kafka_topic_partition_list_offsets_timestamp(
     const rd_kafka_topic_partition_t *rktpar) {
@@ -4888,6 +4898,8 @@ void rd_kafka_topic_partition_list_update(
                 d_priv               = rd_kafka_topic_partition_get_private(d);
                 d_priv->leader_epoch = s_priv->leader_epoch;
                 d_priv->list_offsets_timestamp = s_priv->list_offsets_timestamp;
+                d_priv->has_refusal = s_priv->has_refusal;
+                d_priv->refusal = s_priv->refusal;
                 d_priv->current_leader_epoch = s_priv->current_leader_epoch;
                 d_priv->topic_id             = s_priv->topic_id;
                 rd_kafka_topic_partition_copy_broker_reply(d, s);
@@ -5479,6 +5491,7 @@ void rd_kafka_topic_partition_list_clear_replies(rd_kafka_topic_partition_list_t
                         rd_free(priv->reply);
                         priv->reply = NULL;
                         priv->list_offsets_timestamp = -1;
+                        priv->has_refusal = rd_false;
                 }
         }
 }

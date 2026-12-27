@@ -1340,3 +1340,21 @@ Boundless NativeClient::connect needs the full v0 fallback to fit.
 Run 0000 metadata_layout and the Program's short and long name opening
 cases. Recheck on upgrade and drop this once upstream sizing covers
 our extended layout. No matching upstream fix found at 9f2e1607.
+
+## Boundless #2278 and #2427 · ListOffsets request semantics
+
+v2.16.0 and master 9f2e1607 select any common version up to v7. A v0
+segment lookup can silently lose the requested lower bound (upstream
+#5719). Omitting read-committed isolation on v1 can return the high
+watermark instead of the stable offset. Both can move a checkpoint past
+records. The maximum-timestamp selector needs v7. Recheck #5719 and
+isolation coverage at each upgrade and retire the gate when upstream
+negotiates these minima. Retain the row facts until provided upstream.
+
+Only the outcome API used by Boundless offsets_for_times and watermarks
+requests this check. Before writing each leader request, reject an
+insufficient version with the existing permanent unsupported error.
+Retain unsent rows until callback or destruction and keep other replies.
+Transport retry, timeout, ordinary offset reset, lag, and admin paths
+are unchanged. Run 0000 request (unittest_ListOffsets_versions) and
+rust-rdkafka test_failure_rows for row lifetime and copy coverage.

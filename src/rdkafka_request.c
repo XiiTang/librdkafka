@@ -629,6 +629,7 @@ rd_kafka_FindCoordinatorRequest(rd_kafka_broker_t *rkb,
  * @brief parameters for the rd_kafka_make_ListOffsetsRequest function.
  */
 typedef struct rd_kafka_ListOffsetRequest_parameters_s {
+        rd_bool_t check_version;
         /** Partitions to request offsets for. */
         rd_kafka_topic_partition_list_t *rktpars;
         /** Isolation level. */
@@ -804,6 +805,20 @@ err_parse:
         return rkbuf->rkbuf_err;
 }
 
+static int16_t rd_kafka_lookup_min_version(
+    const rd_kafka_topic_partition_list_t *rows, rd_bool_t committed) {
+        int16_t minimum = committed ? 2 : 0;
+        int i;
+        for (i = 0; i < rows->cnt; i++) {
+                int64_t selector = rows->elems[i].offset;
+                if (selector == RD_KAFKA_OFFSET_SPEC_MAX_TIMESTAMP)
+                        return 7;
+                if (selector >= 0 && minimum < 1)
+                        minimum = 1;
+        }
+        return minimum;
+}
+
 /**
  * @brief Async maker for ListOffsetsRequest.
  */
@@ -824,6 +839,33 @@ rd_kafka_make_ListOffsetsRequest(rd_kafka_broker_t *rkb,
 
         ApiVersion = rd_kafka_broker_ApiVersion_supported(
             rkb, RD_KAFKAP_ListOffsets, 0, 7, NULL);
+        if (parameters->check_version) {
+                rd_bool_t committed =
+                    rkb->rkb_rk->rk_type == RD_KAFKA_CONSUMER &&
+                    isolation_level == RD_KAFKA_ISOLATION_LEVEL_READ_COMMITTED;
+                int16_t required =
+                    rd_kafka_lookup_min_version(partitions, committed);
+                if (ApiVersion < required) {
+                        /* The maker is destroyed before the callback. Keep
+                         * only this leader's unsent rows with the request. */
+                        rkbuf->rkbuf_u.ListOffsets.refused = parameters->rktpars;
+                        parameters->rktpars = NULL;
+                        for (i = 0; i < partitions->cnt; i++) {
+                                rd_kafka_topic_partition_t *p = &partitions->elems[i];
+                                rd_kafka_topic_partition_private_t *priv =
+                                    rd_kafka_topic_partition_get_private(p);
+                                priv->refusal.selector = p->offset;
+                                priv->refusal.broker_id = rd_kafka_broker_id(rkb);
+                                priv->refusal.required_version = required;
+                                priv->refusal.available_version = ApiVersion;
+                                priv->refusal.read_committed = committed;
+                                priv->has_refusal = rd_true;
+                                p->offset = RD_KAFKA_OFFSET_INVALID;
+                                p->err = RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE;
+                        }
+                        return RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE;
+                }
+        }
         if (ApiVersion == -1) {
                 if (errstr) {
                         rd_snprintf(
@@ -925,7 +967,8 @@ void rd_kafka_ListOffsetsRequest(rd_kafka_broker_t *rkb,
                                  rd_kafka_replyq_t replyq,
                                  rd_kafka_resp_cb_t *resp_cb,
                                  int timeout_ms,
-                                 void *opaque) {
+                                 void *opaque,
+                                 rd_bool_t check_version) {
         rd_kafka_buf_t *rkbuf;
         rd_kafka_topic_partition_list_t *rktpars;
         rd_kafka_ListOffsetRequest_parameters_t *params;
@@ -938,6 +981,7 @@ void rd_kafka_ListOffsetsRequest(rd_kafka_broker_t *rkb,
             (rd_kafka_IsolationLevel_t)rkb->rkb_rk->rk_conf.isolation_level,
             NULL, 0);
 
+        params->check_version = check_version;
         rkbuf = rd_kafka_ListOffsetRequest_buf_new(rkb, partitions);
 
         if (timeout_ms >= 0)
@@ -7662,6 +7706,26 @@ static int unittest_handle_Produce_record_errors(void) {
         RD_UT_PASS();
 }
 
+static int unittest_ListOffsets_versions(void) {
+        rd_kafka_topic_partition_list_t *rows =
+            rd_kafka_topic_partition_list_new(2);
+        rd_kafka_topic_partition_list_add(rows, "t", 0)->offset = -2;
+        rd_kafka_topic_partition_list_add(rows, "t", 1)->offset = -1;
+        RD_UT_ASSERT(rd_kafka_lookup_min_version(rows, rd_false) == 0 &&
+                     rd_kafka_lookup_min_version(rows, rd_true) == 2,
+                     "isolated end requires v2");
+        rows->elems[0].offset = 0;
+        RD_UT_ASSERT(rd_kafka_lookup_min_version(rows, rd_false) == 1 &&
+                     rd_kafka_lookup_min_version(rows, rd_true) == 2,
+                     "timestamp zero requires v1");
+        rows->elems[1].offset = RD_KAFKA_OFFSET_SPEC_MAX_TIMESTAMP;
+        RD_UT_ASSERT(rd_kafka_lookup_min_version(rows, rd_false) == 7 &&
+                     rd_kafka_lookup_min_version(rows, rd_true) == 7,
+                     "maximum timestamp requires v7 for the leader request");
+        rd_kafka_topic_partition_list_destroy(rows);
+        RD_UT_PASS();
+}
+
 static int unittest_ListOffsets_timestamp(void) {
         int version;
         for (version = 0; version <= 1; version++) {
@@ -7717,6 +7781,7 @@ static int unittest_ListOffsets_timestamp(void) {
 int unittest_request(void) {
         int fails = 0;
 
+        fails += unittest_ListOffsets_versions();
         fails += unittest_ListOffsets_timestamp();
         fails += unittest_idempotent_producer();
         fails += ut_legacy_produce_retry();
