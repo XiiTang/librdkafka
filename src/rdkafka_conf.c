@@ -2566,6 +2566,13 @@ static void rd_kafka_defaultconf_set(int scope, void *conf) {
         }
 }
 
+/* The property index is a byte offset. Catch configuration growth on
+ * each target at build time, including builds without runtime asserts. */
+typedef char rd_kafka_conf_must_fit_modified_bitmap[
+    RD_KAFKA_CONF_PROPS_IDX_MAX > sizeof(rd_kafka_conf_t) ? 1 : -1];
+typedef char rd_kafka_topic_conf_must_fit_modified_bitmap[
+    RD_KAFKA_CONF_PROPS_IDX_MAX > sizeof(rd_kafka_topic_conf_t) ? 1 : -1];
+
 rd_kafka_conf_t *rd_kafka_conf_new(void) {
         rd_kafka_conf_t *conf = rd_calloc(1, sizeof(*conf));
         rd_assert(RD_KAFKA_CONF_PROPS_IDX_MAX > sizeof(*conf) &&

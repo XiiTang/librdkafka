@@ -1182,3 +1182,15 @@ are separate. This intentionally loses the extension used by 0.9.0 and
 0.9.1 senders. The Boundless scripted classic leader regression checks
 SyncGroup and notifications. Reassess at each release for upstream support
 for literal-only member subscriptions with an observation hook.
+
+### Configuration size with the classic subscription hook (Boundless #3528)
+
+Our additional callback exhausted the modified-property bitmap on macOS.
+The native constructor asserted before a client could open. Increase the
+index space one 64-bit word as directed by rdkafka_conf.h. The index is
+a byte offset, so compile both size invariants on each target even with
+runtime assertions disabled. Keep the existing runtime checks. No change
+to property defaults, deadlines, retries or shutdown. The Boundless
+classic leader test and current Kafka peers construct actual configurations.
+On each upgrade keep enough words for the combined layout, dropping the
+size adjustment when upstream provides enough room.
