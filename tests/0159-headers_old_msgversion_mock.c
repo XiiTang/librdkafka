@@ -34,11 +34,15 @@
  *       which only support MsgVersion 0 or 1.
  */
 
-#define _MSG_CNT 4
+#define _MSG_CNT 6
 
 static void
 dr_msg_cb(rd_kafka_t *rk, const rd_kafka_message_t *rkmessage, void *opaque) {
         rd_kafka_resp_err_t *err = rkmessage->_private;
+        if (rkmessage->err)
+                TEST_ASSERT(rd_kafka_message_status(rkmessage) ==
+                                RD_KAFKA_MSG_STATUS_NOT_PERSISTED,
+                            "local refusal must not indicate persistence");
         *err                     = rkmessage->err;
 }
 
@@ -50,7 +54,7 @@ static void do_test_headers(int16_t max_version) {
         const char *topic = test_mk_topic_name(__FUNCTION__, 1);
         /* Messages with headers first and between headerless ones */
         const rd_bool_t with_headers[_MSG_CNT] = {rd_true, rd_false, rd_true,
-                                                  rd_false};
+                                                  rd_false, rd_false, rd_false};
         rd_kafka_resp_err_t errs[_MSG_CNT];
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -75,7 +79,16 @@ static void do_test_headers(int16_t max_version) {
 
         for (i = 0; i < _MSG_CNT; i++) {
                 errs[i] = RD_KAFKA_RESP_ERR__IN_PROGRESS;
-                if (with_headers[i])
+                if (i >= 4)
+                        TEST_CALL_ERR__(rd_kafka_producev(
+                            rk, RD_KAFKA_V_TOPIC(topic),
+                            RD_KAFKA_V_PARTITION(0),
+                            RD_KAFKA_V_VALUE("value", 5),
+                            i == 4 ? RD_KAFKA_VTYPE_TIMESTAMP_EXACT
+                                   : RD_KAFKA_VTYPE_TIMESTAMP,
+                            (int64_t)(i == 4 ? 0 : 123),
+                            RD_KAFKA_V_OPAQUE(&errs[i]), RD_KAFKA_V_END));
+                else if (with_headers[i])
                         TEST_CALL_ERR__(rd_kafka_producev(
                             rk, RD_KAFKA_V_TOPIC(topic),
                             RD_KAFKA_V_PARTITION(0),
@@ -94,8 +107,9 @@ static void do_test_headers(int16_t max_version) {
 
         for (i = 0; i < _MSG_CNT; i++) {
                 rd_kafka_resp_err_t exp =
-                    with_headers[i] ? RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE
-                                    : RD_KAFKA_RESP_ERR_NO_ERROR;
+                    with_headers[i] || (i >= 4 && max_version == 1)
+                        ? RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE
+                        : RD_KAFKA_RESP_ERR_NO_ERROR;
                 TEST_ASSERT(errs[i] == exp, "message %d: expected %s, not %s",
                             i, rd_kafka_err2name(exp),
                             rd_kafka_err2name(errs[i]));
@@ -103,7 +117,8 @@ static void do_test_headers(int16_t max_version) {
 
         TEST_CALL_ERR__(
             rd_kafka_query_watermark_offsets(rk, topic, 0, &lo, &hi, 10000));
-        TEST_ASSERT(hi - lo == 2, "expected 2 messages in the log, not %d",
+        TEST_ASSERT(hi - lo == (max_version == 1 ? 2 : 4),
+                    "unexpected message count in the log: %d",
                     (int)(hi - lo));
 
         rd_kafka_destroy(rk);

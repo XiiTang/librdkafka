@@ -5221,6 +5221,19 @@ int rd_kafka_ProduceRequest(rd_kafka_broker_t *rkb,
         cnt = rd_kafka_msgq_len(&rkbuf->rkbuf_batch.msgq);
         rd_dassert(cnt > 0);
 
+        if (unlikely(rkbuf->rkbuf_batch.refused_format.missing_headers ||
+                     rkbuf->rkbuf_batch.refused_format.missing_timestamp)) {
+                rd_kafka_Produce_result_t result = {
+                    .offset = RD_KAFKA_OFFSET_INVALID,
+                    .timestamp = -1,
+                    .refused_format = rkbuf->rkbuf_batch.refused_format};
+                rd_kafka_msgbatch_handle_Produce_result(
+                    rkb, &rkbuf->rkbuf_batch,
+                    RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE, &result, rkbuf);
+                rd_kafka_buf_destroy(rkbuf);
+                return cnt;
+        }
+
         rd_avg_add(&rktp->rktp_rkt->rkt_avg_batchcnt, (int64_t)cnt);
         rd_avg_add(&rktp->rktp_rkt->rkt_avg_batchsize, (int64_t)MessageSetSize);
 
@@ -7336,6 +7349,50 @@ static int unittest_idempotent_producer(void) {
         /* Verify the expected number of good delivery reports were seen
          */
         RD_UT_ASSERT(drcnt == msgcnt, "expected %d DRs, not %d", msgcnt, drcnt);
+
+        /* Reconstruct a three-record retry after a format downgrade.
+         * Only the middle record has an explicit timestamp. */
+        {
+                rd_kafka_msg_t *first, *middle;
+                const rd_kafka_message_t *msg;
+                const rd_kafka_produce_format_t *format;
+                rd_kafka_msgq_t *q = &rktp->rktp_xmit_msgq;
+
+                rd_kafka_broker_lock(rkb);
+                rkb->rkb_features = RD_KAFKA_FEATURE_UNITTEST;
+                rd_kafka_broker_unlock(rkb);
+
+                ut_create_msgs(q, msgcnt + 1, 3);
+                first = rd_kafka_msgq_first(q);
+                first->rkm_u.producer.last_msgid = msgcnt + 3;
+                first->rkm_status = RD_KAFKA_MSG_STATUS_POSSIBLY_PERSISTED;
+                middle = TAILQ_NEXT(first, rkm_link);
+                middle->rkm_u.producer.timestamp_exact = rd_true;
+
+                r = rd_kafka_ProduceRequest(rkb, rktp, pid, 0);
+                RD_UT_ASSERT(r == 3 && !rd_kafka_msgq_len(q),
+                             "retry span was split");
+                RD_UT_ASSERT(!rd_atomic32_get(&rktp->rktp_msgs_inflight),
+                             "refused records still in flight");
+                rkev = rd_kafka_queue_poll(rkqu, 1000);
+                RD_UT_ASSERT(rkev && rd_kafka_event_message_count(rkev) == 3,
+                             "expected one report batch");
+                format = rd_kafka_event_produce_format(rkev);
+                RD_UT_ASSERT(format && format->magic == 0 &&
+                                 format->missing_timestamp,
+                             "missing retry refusal");
+                for (i = 0; i < 3; i++) {
+                        msg = rd_kafka_event_message_next(rkev);
+                        RD_UT_ASSERT(msg && msg->err ==
+                                                RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE,
+                                     "unexpected retry result");
+                        RD_UT_ASSERT(rd_kafka_message_status(msg) ==
+                                         (i == 0 ? RD_KAFKA_MSG_STATUS_POSSIBLY_PERSISTED
+                                                 : RD_KAFKA_MSG_STATUS_NOT_PERSISTED),
+                                     "retry changed persistence");
+                }
+                rd_kafka_event_destroy(rkev);
+        }
 
         rd_kafka_Produce_result_destroy(result);
         rd_kafka_queue_destroy(rkqu);

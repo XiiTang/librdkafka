@@ -824,6 +824,8 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
         int msgcnt        = 0;
         const rd_ts_t now = rd_clock();
 
+        rd_kafka_produce_format_t *refusal = &msetw->msetw_batch->refused_format;
+
         /* Acquire BaseTimestamp from first message. */
         rkm = TAILQ_FIRST(&rkmq->rkmq_msgs);
         rd_kafka_assert(NULL, rkm);
@@ -882,9 +884,36 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
                         break;
                 }
 
+                /* An initial batch can end before an unencodable record.
+                 * An idempotent retry must retain its original sequence
+                 * span, even if the new leader has an older format. */
+                if (unlikely(msetw->msetw_MsgVersion < 2)) {
+                        int headers = rkm->rkm_headers &&
+                                      rd_kafka_header_cnt(rkm->rkm_headers);
+                        int timestamp = msetw->msetw_MsgVersion == 0 &&
+                                        rkm->rkm_u.producer.timestamp_exact;
+                        if (headers || timestamp) {
+                                if (msgcnt && !msetw->msetw_batch->last_msgid)
+                                        break;
+                                refusal->broker_id = rkb->rkb_nodeid;
+                                refusal->api_version = msetw->msetw_ApiVersion;
+                                refusal->magic = (int8_t)msetw->msetw_MsgVersion;
+                                refusal->missing_headers |= headers;
+                                refusal->missing_timestamp |= timestamp;
+                        }
+                }
+
                 /* Move message to buffer's queue */
                 rd_kafka_msgq_deq(rkmq, rkm, 1);
                 rd_kafka_msgq_enq(&msetw->msetw_batch->msgq, rkm);
+
+                if (unlikely(refusal->missing_headers ||
+                             refusal->missing_timestamp)) {
+                        msgcnt++;
+                        if (!msetw->msetw_batch->last_msgid)
+                                break;
+                        continue;
+                }
 
                 msetw->msetw_messages_kvlen += rkm->rkm_len + rkm->rkm_key_len;
 
@@ -1365,6 +1394,14 @@ rd_kafka_msgset_writer_finalize(rd_kafka_msgset_writer_t *msetw,
                      0)) {
                 rd_kafka_buf_destroy(rkbuf);
                 return NULL;
+        }
+
+        /* Complete the rejected batch through the ordinary permanent
+         * Produce error path. It must never reach the outbound queue. */
+        if (unlikely(msetw->msetw_batch->refused_format.missing_headers ||
+                     msetw->msetw_batch->refused_format.missing_timestamp)) {
+                rd_kafka_msgbatch_ready_produce(msetw->msetw_batch);
+                return rkbuf;
         }
 
         /* Total size of messages */

@@ -274,6 +274,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
 
         memset(&rkm->rkm_u.producer, 0, sizeof(rkm->rkm_u.producer));
 
+        rkm->rkm_u.producer.timestamp_exact = timestamp_exact;
         if (timestamp_exact || timestamp)
                 rkm->rkm_timestamp = timestamp;
         else
@@ -447,8 +448,9 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
                 case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
-                        timestamp_exact = vu->vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = vu->u.i64;
+                        timestamp_exact = vu->vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT ||
+                                          rkm->rkm_timestamp != 0;
                         break;
 
                 case RD_KAFKA_VTYPE_HEADER:
@@ -632,8 +634,9 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
 
                 case RD_KAFKA_VTYPE_TIMESTAMP:
                 case RD_KAFKA_VTYPE_TIMESTAMP_EXACT:
-                        timestamp_exact = vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT;
                         rkm->rkm_timestamp = va_arg(ap, int64_t);
+                        timestamp_exact = vtype == RD_KAFKA_VTYPE_TIMESTAMP_EXACT ||
+                                          rkm->rkm_timestamp != 0;
                         break;
 
                 case RD_KAFKA_VTYPE_HEADER: {

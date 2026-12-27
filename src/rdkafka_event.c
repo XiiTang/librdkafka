@@ -197,6 +197,18 @@ const char *rd_kafka_event_config_string(rd_kafka_event_t *rkev) {
         }
 }
 
+const rd_kafka_produce_format_t *
+rd_kafka_event_produce_format(const rd_kafka_event_t *event) {
+        const rd_kafka_Produce_result_t *result;
+        if (event->rko_type != RD_KAFKA_OP_DR ||
+            !(result = event->rko_u.dr.presult))
+                return NULL;
+        return result->refused_format.missing_headers ||
+                       result->refused_format.missing_timestamp
+                   ? &result->refused_format
+                   : NULL;
+}
+
 int rd_kafka_event_unexpected_produce_target(const rd_kafka_event_t *event,
                                              const char **topic,
                                              int32_t *len,

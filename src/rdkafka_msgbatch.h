@@ -31,6 +31,7 @@ typedef struct rd_kafka_msgbatch_s {
         rd_kafka_toppar_t *rktp; /**< Reference to partition */
 
         rd_kafka_msgq_t msgq; /**< Messages in batch */
+        rd_kafka_produce_format_t refused_format;
 
         /* Following fields are for Idempotent Producer use */
         rd_kafka_pid_t pid;        /**< Producer Id and Epoch */

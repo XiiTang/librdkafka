@@ -1272,3 +1272,27 @@ Remove when the same facts are available on upstream error events.
 
 For supplied transport the saved peer is the runtime dial argument.
 rd_ut_frame_peer checks coordinator changes before and during handoff.
+
+## Boundless #2424 · legacy Produce formats
+
+The inherited v2.16.0 writer silently omits headers below magic 2 and
+timestamps below magic 1. See confluentinc/librdkafka#5722. Test 0159
+starts from the test in open PR #5734 (1ed6e28e), extended for nonzero
+timestamps and our explicit epoch zero. Check both reports and log length.
+
+Decide at each leader's writer. Split a fresh batch before a record that
+would lose a field. Reject that record through the permanent Produce
+failure path before queuing bytes, retaining the chosen format on the
+delivery event. A reconstructed idempotent batch must keep its original
+sequence span. Reject it together and keep any earlier uncertainty about
+persistence. Use normal flight accounting, epoch recovery and transaction
+failure handling. Empty headers and automatic timestamps impose no floor.
+The event getter borrows a fixed-size summary until event destruction.
+Remove the guard when upstream protects both fields, retaining the event
+facts and explicit zero until there are equivalent APIs.
+
+The request unit test also reconstructs a downgraded idempotent span
+with a timestamp in its middle and checks flight count, all delivery
+reports and prior persistence uncertainty. No changes to cancellation,
+timeout, backoff or close. Boundless uses this through rust-rdkafka's
+BaseProducer and the Kafka delivery conversion in output.rs.

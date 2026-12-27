@@ -11987,6 +11987,21 @@ rd_kafka_event_response_frame(const rd_kafka_event_t *event);
 /** Same measurement as rd_kafka_error_metadata_items for queued errors. */
 RD_EXPORT uint64_t rd_kafka_event_metadata_items(const rd_kafka_event_t *event,
                                                 uint64_t *maximum);
+/** Local refusal at the selected leader, before Produce transmission.
+ * A reconstructed retry batch must stay together. The flags describe
+ * the fields its selected format could not carry. */
+typedef struct rd_kafka_produce_format_s {
+        int32_t broker_id;
+        int16_t api_version;
+        int8_t magic;
+        int8_t missing_headers;
+        int8_t missing_timestamp;
+} rd_kafka_produce_format_t;
+
+/** Borrowed for the lifetime of this delivery event, otherwise NULL. */
+RD_EXPORT const rd_kafka_produce_format_t *
+rd_kafka_event_produce_format(const rd_kafka_event_t *event);
+
 /* Borrow the unmatched wire key from a delivery event, if any.
  * A negative length denotes a null topic. */
 RD_EXPORT int rd_kafka_event_unexpected_produce_target(

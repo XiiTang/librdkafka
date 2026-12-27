@@ -79,6 +79,7 @@ typedef struct rd_kafka_Produce_result_record_error {
  */
 typedef struct rd_kafka_Produce_result {
         rd_kafka_broker_reply_t *reply;
+        rd_kafka_produce_format_t refused_format;
         rd_kafkap_str_t *unexpected_topic; /**< Wrong Produce reply key */
         int32_t unexpected_partition;
         int64_t offset;    /**< Assigned offset of first message */
@@ -146,6 +147,7 @@ typedef struct rd_kafka_msg_s {
                                               *   the batch can be
                                               *   identically reconstructed.
                                               */
+                        rd_bool_t timestamp_exact; /* Explicit, even zero */
                         int retries;         /* Number of retries so far */
                         const char *errstr;  /* Error string for this message */
                 } producer;
