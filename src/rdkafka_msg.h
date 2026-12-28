@@ -147,6 +147,8 @@ typedef struct rd_kafka_msg_s {
                                               *   the batch can be
                                               *   identically reconstructed.
                                               */
+                        size_t queue_bytes; /* Original debit, even after
+                                               detaching app headers. */
                         rd_bool_t timestamp_exact; /* Explicit, even zero */
                         int retries;         /* Number of retries so far */
                         const char *errstr;  /* Error string for this message */

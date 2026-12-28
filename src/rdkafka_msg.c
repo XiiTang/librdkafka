@@ -121,7 +121,7 @@ void rd_kafka_msg_destroy(rd_kafka_t *rk, rd_kafka_msg_t *rkm) {
         if (rkm->rkm_flags & RD_KAFKA_MSG_F_ACCOUNT) {
                 rd_dassert(rk || rkm->rkm_rkmessage.rkt);
                 rd_kafka_curr_msgs_sub(rk ? rk : rkm->rkm_rkmessage.rkt->rkt_rk,
-                                       1, rkm->rkm_len);
+                                       1, rkm->rkm_u.producer.queue_bytes);
         }
 
         if (rkm->rkm_headers)
@@ -233,9 +233,11 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
                                          int64_t timestamp,
                                          rd_bool_t timestamp_exact,
                                          rd_kafka_produce_size_t *refusal,
+                                         rd_kafka_produce_queue_t *queue,
                                          rd_ts_t now) {
         rd_kafka_msg_t *rkm;
         size_t hdrs_size = 0;
+        size_t queue_bytes;
         size_t estimated;
         size_t maximum = (size_t)rkt->rkt_rk->rk_conf.max_msg_size;
 
@@ -259,13 +261,23 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
                 return NULL;
         }
 
-        if (msgflags & RD_KAFKA_MSG_F_BLOCK)
-                *errp = rd_kafka_curr_msgs_add(
-                    rkt->rkt_rk, 1, len, 1 /*block*/,
-                    (msgflags & RD_KAFKA_MSG_F_RKT_RDLOCKED) ? &rkt->rkt_lock
-                                                             : NULL);
-        else
-                *errp = rd_kafka_curr_msgs_add(rkt->rkt_rk, 1, len, 0, NULL);
+        queue_bytes = len;
+        if (rkt->rkt_rk->rk_conf.runtime_connect_cb) {
+                /* Raw bytes only. The accepted wire estimate above bounds
+                 * their sum, including both spans of each counted header. */
+                queue_bytes += keylen;
+                if (hdrs) {
+                        const rd_kafka_header_t *hdr;
+                        int i;
+                        RD_LIST_FOREACH(hdr, &hdrs->rkhdrs_list, i)
+                                queue_bytes += hdr->rkhdr_name_size +
+                                               hdr->rkhdr_value_size;
+                }
+        }
+        *errp = rd_kafka_curr_msgs_add(
+            rkt->rkt_rk, 1, queue_bytes, msgflags & RD_KAFKA_MSG_F_BLOCK,
+            (msgflags & RD_KAFKA_MSG_F_RKT_RDLOCKED) ? &rkt->rkt_lock : NULL,
+            queue);
 
         if (unlikely(*errp)) {
                 if (errnop)
@@ -280,6 +292,7 @@ static rd_kafka_msg_t *rd_kafka_msg_new0(rd_kafka_topic_t *rkt,
             len, key, keylen, msg_opaque);
 
         memset(&rkm->rkm_u.producer, 0, sizeof(rkm->rkm_u.producer));
+        rkm->rkm_u.producer.queue_bytes = queue_bytes;
 
         rkm->rkm_u.producer.timestamp_exact = timestamp_exact;
         if (timestamp_exact || timestamp)
@@ -339,7 +352,7 @@ int rd_kafka_msg_new(rd_kafka_topic_t *rkt,
         /* Create message */
         rkm = rd_kafka_msg_new0(rkt, force_partition, msgflags, payload, len,
                                 key, keylen, msg_opaque, &err, &errnox, NULL, 0,
-                                rd_false, NULL, rd_clock());
+                                rd_false, NULL, NULL, rd_clock());
         if (unlikely(!rkm)) {
                 /* errno is already set by msg_new() */
                 rd_kafka_set_last_error(err, errnox);
@@ -397,6 +410,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
         int existing                 = 0;
         rd_bool_t timestamp_exact    = rd_false;
         rd_kafka_produce_size_t *refusal = NULL;
+        rd_kafka_produce_queue_t *queue = NULL;
         size_t i;
 
         if (unlikely(rd_kafka_check_produce(rk, &error)))
@@ -448,6 +462,10 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
 
                 case RD_KAFKA_VTYPE_SIZE_REFUSAL:
                         refusal = vu->u.ptr;
+                        break;
+
+                case RD_KAFKA_VTYPE_QUEUE_REFUSAL:
+                        queue = vu->u.ptr;
                         break;
 
                 case RD_KAFKA_VTYPE_OPAQUE:
@@ -519,7 +537,7 @@ rd_kafka_produceva(rd_kafka_t *rk, const rd_kafka_vu_t *vus, size_t cnt) {
             rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
             rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len, rkm->rkm_opaque, &err,
             NULL, app_hdrs ? app_hdrs : hdrs, rkm->rkm_timestamp, timestamp_exact,
-            refusal, rd_clock());
+            refusal, queue, rd_clock());
 
         if (unlikely(err)) {
                 error = rd_kafka_error_new(err, "Failed to produce message: %s",
@@ -593,6 +611,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
         int existing                 = 0;
         rd_bool_t timestamp_exact    = rd_false;
         rd_kafka_produce_size_t *refusal = NULL;
+        rd_kafka_produce_queue_t *queue = NULL;
 
         if (unlikely((err = rd_kafka_check_produce(rk, NULL))))
                 return err;
@@ -639,6 +658,10 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
 
                 case RD_KAFKA_VTYPE_SIZE_REFUSAL:
                         refusal = va_arg(ap, rd_kafka_produce_size_t *);
+                        break;
+
+                case RD_KAFKA_VTYPE_QUEUE_REFUSAL:
+                        queue = va_arg(ap, rd_kafka_produce_queue_t *);
                         break;
 
                 case RD_KAFKA_VTYPE_OPAQUE:
@@ -703,7 +726,7 @@ rd_kafka_resp_err_t rd_kafka_producev(rd_kafka_t *rk, ...) {
                     rkt, rkm->rkm_partition, rkm->rkm_flags, rkm->rkm_payload,
                     rkm->rkm_len, rkm->rkm_key, rkm->rkm_key_len,
                     rkm->rkm_opaque, &err, NULL, app_hdrs ? app_hdrs : hdrs,
-                    rkm->rkm_timestamp, timestamp_exact, refusal, rd_clock());
+                    rkm->rkm_timestamp, timestamp_exact, refusal, queue, rd_clock());
 
         if (unlikely(err)) {
                 rd_kafka_topic_destroy0(rkt);
@@ -825,7 +848,7 @@ int rd_kafka_produce_batch(rd_kafka_topic_t *app_rkt,
                     msgflags, rkmessages[i].payload, rkmessages[i].len,
                     rkmessages[i].key, rkmessages[i].key_len,
                     rkmessages[i]._private, &rkmessages[i].err, NULL, NULL,
-                    utc_now, rd_false, NULL, now);
+                    utc_now, rd_false, NULL, NULL, now);
                 if (unlikely(!rkm)) {
                         if (rkmessages[i].err == RD_KAFKA_RESP_ERR__QUEUE_FULL)
                                 all_err = rkmessages[i].err;
@@ -2896,6 +2919,68 @@ static int unittest_msgq_many_retries(void) {
         RD_UT_PASS();
 }
 
+static int ut_no_broker(int fd, const char *name, uint64_t id, void *opaque) {
+        return -1;
+}
+
+static int ut_producer_queue_bytes(void) {
+        int runtime;
+        for (runtime = 0; runtime <= 1; runtime++) {
+                rd_kafka_conf_t *conf = rd_kafka_conf_new();
+                rd_kafka_t *rk;
+                rd_kafka_topic_t *rkt;
+                rd_kafka_headers_t *headers = rd_kafka_headers_new(2);
+                rd_kafka_msg_t *held;
+                rd_kafka_resp_err_t err;
+                rd_kafka_produce_queue_t queue = RD_ZERO_INIT;
+                rd_kafka_produce_size_t size = RD_ZERO_INIT;
+                char key[1017] = {0};
+                unsigned int count;
+                size_t bytes;
+                rd_kafka_conf_set(conf, "queue.buffering.max.kbytes", "1",
+                                  NULL, 0);
+                if (runtime)
+                        rd_kafka_conf_set_runtime_connect_cb(conf, ut_no_broker);
+                rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, NULL, 0);
+                RD_UT_ASSERT(rk, "producer creation");
+                rkt = rd_kafka_topic_new(rk, "t", NULL);
+                RD_UT_ASSERT(rkt, "topic creation");
+                rd_kafka_header_add(headers, "a\0b", 3, "v", 1);
+                rd_kafka_header_add(headers, "key", 3, NULL, 0);
+                held = rd_kafka_msg_new0(
+                    rkt, 0, 0, NULL, 0, key, sizeof(key), NULL, &err, NULL,
+                    headers, 0, rd_false, NULL, NULL, rd_clock());
+                RD_UT_ASSERT(held && !err, "exact raw fit");
+                rd_kafka_curr_msgs_get(rk, &count, &bytes);
+                RD_UT_ASSERT(count == 1 && bytes == (runtime ? 1024 : 0),
+                             "unexpected queue debit");
+                if (runtime) {
+                        err = rd_kafka_producev(
+                            rk, RD_KAFKA_V_TOPIC("t"), RD_KAFKA_V_KEY("x", 1),
+                            RD_KAFKA_VTYPE_QUEUE_REFUSAL, &queue,
+                            RD_KAFKA_VTYPE_SIZE_REFUSAL, &size, RD_KAFKA_V_END);
+                        RD_UT_ASSERT(err == RD_KAFKA_RESP_ERR__QUEUE_FULL &&
+                                         queue.held_bytes == 1024 &&
+                                         queue.maximum_bytes == 1024 &&
+                                         queue.requested_bytes == 1 &&
+                                         queue.held_messages == 1 &&
+                                         queue.maximum_messages == 100000 &&
+                                         size.maximum == 0,
+                                     "wrong refusal or snapshot");
+                }
+                /* The immediate partitioning failure path returns headers
+                 * to the caller before destroying the message. */
+                held->rkm_headers = NULL;
+                rd_kafka_msg_destroy(rk, held);
+                rd_kafka_headers_destroy(headers);
+                rd_kafka_curr_msgs_get(rk, &count, &bytes);
+                RD_UT_ASSERT(count == 0 && bytes == 0, "missing refund");
+                rd_kafka_topic_destroy(rkt);
+                rd_kafka_destroy(rk);
+        }
+        RD_UT_PASS();
+}
+
 static int ut_local_produce_size(void) {
         char value[1000] = {0};
         rd_kafka_produce_size_t size = {0};
@@ -2921,6 +3006,7 @@ int unittest_msg(void) {
         int fails              = 0;
         double insert_baseline = 0.0;
 
+        fails += ut_producer_queue_bytes();
         fails += ut_local_produce_size();
         fails += unittest_msgq_order("FIFO", 1, rd_kafka_msg_cmp_msgid);
         fails += unittest_retry_backoff_us();

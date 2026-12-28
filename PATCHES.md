@@ -1358,3 +1358,22 @@ Retain unsent rows until callback or destruction and keep other replies.
 Transport retry, timeout, ordinary offset reset, lag, and admin paths
 are unchanged. Run 0000 request (unittest_ListOffsets_versions) and
 rust-rdkafka test_failure_rows for row lifetime and copy coverage.
+
+## Boundless #3233 · Runtime producer queue
+
+v2.16.0 and 9f2e1607 charge payload only. Boundless releases temporary key
+and header charges once the native send copies them. For runtime transports
+charge the original key, counted header names and values alongside the
+payload against queue.buffering.max.kbytes. Keep one debit on the message
+through retries. The original destruction path refunds it even when failed
+partitioning detached the caller's headers. Non-runtime producers keep
+upstream accounting. Keep the count check and queue-full result. A blocking
+runtime send larger than the entire budget cannot become eligible by
+waiting, so refuse it immediately. Boundless uses nonblocking enqueue.
+
+The optional producev/produceva queue snapshot is taken under the admission
+lock for the rejected call. No reply or status is inferred later. The
+Boundless Kafka producer uses it for enqueue_rejected. Run 0000 msg
+(ut_producer_queue_bytes), rust-rdkafka failure rows and the Boundless
+queue-pressure tests. Reassess at upgrades and remove when upstream
+accounts all raw spans and exposes the refusal counters.

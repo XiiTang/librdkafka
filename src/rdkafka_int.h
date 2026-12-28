@@ -1001,7 +1001,8 @@ rd_kafka_curr_msgs_add(rd_kafka_t *rk,
                        unsigned int cnt,
                        size_t size,
                        int block,
-                       rwlock_t *rdlock) {
+                       rwlock_t *rdlock,
+                       rd_kafka_produce_queue_t *refusal) {
 
         if (rk->rk_type != RD_KAFKA_PRODUCER)
                 return RD_KAFKA_RESP_ERR_NO_ERROR;
@@ -1010,9 +1011,16 @@ rd_kafka_curr_msgs_add(rd_kafka_t *rk,
         while (
             unlikely((rk->rk_curr_msgs.max_cnt > 0 &&
                       rk->rk_curr_msgs.cnt + cnt > rk->rk_curr_msgs.max_cnt) ||
-                     (unsigned long long)(rk->rk_curr_msgs.size + size) >
-                         (unsigned long long)rk->rk_curr_msgs.max_size)) {
-                if (!block) {
+                     size > rk->rk_curr_msgs.max_size - rk->rk_curr_msgs.size)) {
+                if (!block || (rk->rk_conf.runtime_connect_cb &&
+                               size > rk->rk_curr_msgs.max_size)) {
+                        if (refusal) {
+                                refusal->maximum_bytes = rk->rk_curr_msgs.max_size;
+                                refusal->held_bytes = rk->rk_curr_msgs.size;
+                                refusal->requested_bytes = size;
+                                refusal->maximum_messages = rk->rk_curr_msgs.max_cnt;
+                                refusal->held_messages = rk->rk_curr_msgs.cnt;
+                        }
                         mtx_unlock(&rk->rk_curr_msgs.lock);
                         return RD_KAFKA_RESP_ERR__QUEUE_FULL;
                 }

@@ -1260,6 +1260,16 @@ typedef struct rd_kafka_produce_size_s {
         size_t observed;
 } rd_kafka_produce_size_t;
 
+/** Optional snapshot at a QUEUE_FULL refusal of this record. Zero-initialize
+ * before each call. No pointer is retained. A zero maximum count is unlimited. */
+typedef struct rd_kafka_produce_queue_s {
+        size_t maximum_bytes;
+        size_t held_bytes;
+        size_t requested_bytes;
+        unsigned int maximum_messages;
+        unsigned int held_messages;
+} rd_kafka_produce_queue_t;
+
 /**
  * @enum rd_kafka_vtype_t
  *
@@ -1286,6 +1296,7 @@ typedef enum rd_kafka_vtype_t {
         RD_KAFKA_VTYPE_HEADERS,   /**< (rd_kafka_headers_t *) Headers list */
         RD_KAFKA_VTYPE_TIMESTAMP_EXACT, /**< (int64_t) UTC milliseconds, including zero */
         RD_KAFKA_VTYPE_SIZE_REFUSAL, /**< (rd_kafka_produce_size_t *) or vu.u.ptr */
+        RD_KAFKA_VTYPE_QUEUE_REFUSAL, /**< (rd_kafka_produce_queue_t *) or vu.u.ptr */
 } rd_kafka_vtype_t;
 
 
