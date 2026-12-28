@@ -1374,7 +1374,8 @@ waiting, so refuse it immediately. Boundless uses nonblocking enqueue.
 The optional producev/produceva queue snapshot is taken under the admission
 lock for the rejected call. No reply or status is inferred later. The
 Boundless Kafka producer uses it for enqueue_rejected. Run 0000 msg
-(ut_producer_queue_bytes), rust-rdkafka failure rows and the Boundless
+(ut_producer_queue_bytes includes a blocking key one byte larger than
+the empty queue), rust-rdkafka failure rows and the Boundless
 queue-pressure tests. Reassess at upgrades and remove when upstream
 accounts all raw spans and exposes the refusal counters.
 

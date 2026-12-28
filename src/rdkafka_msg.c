@@ -2989,6 +2989,27 @@ static int ut_producer_queue_bytes(void) {
                 rd_kafka_headers_destroy(headers);
                 rd_kafka_curr_msgs_get(rk, &count, &bytes);
                 RD_UT_ASSERT(count == 0 && bytes == 0, "missing refund");
+                if (runtime) {
+                        char too_large[1025] = {0};
+                        /* No delivery can free enough space, even with
+                         * an empty queue. BLOCK must not wait here. */
+                        err = rd_kafka_producev(
+                            rk, RD_KAFKA_V_TOPIC("t"),
+                            RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_BLOCK),
+                            RD_KAFKA_V_KEY(too_large, sizeof(too_large)),
+                            RD_KAFKA_VTYPE_QUEUE_REFUSAL, &queue,
+                            RD_KAFKA_VTYPE_SIZE_REFUSAL, &size, RD_KAFKA_V_END);
+                        RD_UT_ASSERT(err == RD_KAFKA_RESP_ERR__QUEUE_FULL &&
+                                         queue.held_bytes == 0 &&
+                                         queue.held_messages == 0 &&
+                                         queue.maximum_bytes == 1024 &&
+                                         queue.requested_bytes == 1025 &&
+                                         size.maximum == 0,
+                                     "impossible blocking admission");
+                        rd_kafka_curr_msgs_get(rk, &count, &bytes);
+                        RD_UT_ASSERT(count == 0 && bytes == 0,
+                                     "blocking refusal debited the queue");
+                }
                 rd_kafka_topic_destroy(rkt);
                 rd_kafka_destroy(rk);
         }
