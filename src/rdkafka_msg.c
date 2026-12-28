@@ -211,6 +211,20 @@ static rd_kafka_msg_t *rd_kafka_msg_new00(rd_kafka_topic_t *rkt,
 
 
 
+size_t rd_kafka_produce_message_max_bytes(size_t body, size_t max_headers) {
+        const size_t cap = 1000000000; /* message.max.bytes in rdkafka_conf.c */
+        const size_t lengths = 2 * RD_UVARINT_ENC_SIZEOF(int32_t);
+        size_t estimate;
+
+        /* This leaves the sum below 2 * cap + fixed overhead even on
+         * a 32-bit target. Neither input is trusted to fit in int32_t. */
+        if (body >= cap || max_headers > cap / lengths)
+                return cap;
+        estimate = rd_kafka_msg_max_wire_size(0, body, max_headers * lengths);
+        return RD_MIN(cap, RD_MAX((size_t)1000, estimate));
+}
+
+
 /**
  * @brief Create a new Producer message.
  *
@@ -2987,6 +3001,17 @@ static int ut_local_produce_size(void) {
         rd_kafka_conf_t *conf = rd_kafka_conf_new();
         rd_kafka_resp_err_t err;
         rd_kafka_t *rk;
+        RD_UT_ASSERT(rd_kafka_produce_message_max_bytes(65536, 0) == 65572 &&
+                         rd_kafka_produce_message_max_bytes(65536, 128) == 66852 &&
+                         rd_kafka_produce_message_max_bytes(0, 0) == 1000,
+                     "wrong record or header framing");
+        RD_UT_ASSERT(
+            rd_kafka_produce_message_max_bytes(999998683, 128) == 999999999 &&
+                rd_kafka_produce_message_max_bytes(999998684, 128) == 1000000000 &&
+                rd_kafka_produce_message_max_bytes(999998685, 128) == 1000000000 &&
+                rd_kafka_produce_message_max_bytes(SIZE_MAX, 0) == 1000000000 &&
+                rd_kafka_produce_message_max_bytes(0, SIZE_MAX) == 1000000000,
+            "producer sizing did not saturate");
         rd_kafka_conf_set(conf, "message.max.bytes", "1000", NULL, 0);
         rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, NULL, 0);
         RD_UT_ASSERT(rk, "failed to create producer");

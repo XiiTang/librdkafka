@@ -1260,6 +1260,11 @@ typedef struct rd_kafka_produce_size_s {
         size_t observed;
 } rd_kafka_produce_size_t;
 
+/** Choose message.max.bytes for a raw record budget (including key and
+ * header data) and a maximum header count, within native config bounds. */
+RD_EXPORT size_t rd_kafka_produce_message_max_bytes(size_t body,
+                                                    size_t max_headers);
+
 /** Optional snapshot at a QUEUE_FULL refusal of this record. Zero-initialize
  * before each call. No pointer is retained. A zero maximum count is unlimited. */
 typedef struct rd_kafka_produce_queue_s {

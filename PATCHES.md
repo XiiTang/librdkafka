@@ -1377,3 +1377,13 @@ Boundless Kafka producer uses it for enqueue_rejected. Run 0000 msg
 (ut_producer_queue_bytes), rust-rdkafka failure rows and the Boundless
 queue-pressure tests. Reassess at upgrades and remove when upstream
 accounts all raw spans and exposes the refusal counters.
+
+## Boundless #3233 · producer record framing
+
+The runtime selects message.max.bytes from the raw body budget. Keep the
+native estimator and its two worst-case header lengths together in
+rd_kafka_produce_message_max_bytes. Check the Rust binding in
+producer_limit_includes_record_and_header_lengths and the configuration
+bounds in ut_local_produce_size. This is integration policy on 2.16.0.
+Retire when the public API exposes equivalent sizing or the runtime no
+longer needs a separate raw budget.
